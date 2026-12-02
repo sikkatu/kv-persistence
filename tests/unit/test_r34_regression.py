@@ -168,8 +168,8 @@ def test_r5_reasoning_word_fallback(tmp_path):
         srv.shutdown()
     out = p.stdout + p.stderr
     assert p.returncode == 1, out[-800:]
-    assert "prompt-1" in out and "FAIL" in out, out[-800:]
-
+    m = re.search(r"^\| prompt-1 \|[^\n]*\| FAIL \|$", out, re.M)
+    assert m, "prompt-1 must show FAIL in the verdict column:\n" + out[-1200:]
 
 def test_r5_empty_answers_inconclusive(tmp_path):
     """> R5b: empty reasoning AND content, no logprobs -> the compare says
@@ -287,6 +287,33 @@ def test_r8_gate_shortfall_is_inconclusive(tmp_path):
     out = p.stdout + p.stderr
     assert p.returncode == 5, out[-800:]
     assert "expected chunks were stored" in out, out[-800:]
+
+
+def test_r8_subchunk_probe_does_not_block_gate(tmp_path):
+    """> R8 killer (reviewer fix): a SUB-chunk probe stores NOTHING (0 keys)
+    + T1 repeats that store NOTHING (real LMCache never re-stores a cached
+    prefix). Old event counting (C_ROUNDS+4 lines INCLUDING the probe) sees
+    4 lines < 5 -> INCONCLUSIVE; the r34 chunk sum (16 keys >= 16) passes.
+    This is the real semantic difference M8 must die on."""
+    h = _h()
+    srv, port = h._start_api(tmp_path)
+    h._Stub.len_token_divisor = 8.0      # probe 2000 chars -> 250 tokens < 256 chunk
+    h._Stub.no_store_phases = "d1"       # T1 is a cache hit: no new store line
+    h._Stub.delay_first_byte = 1.0
+    try:
+        p, _ = h._run_pr(tmp_path, port, rounds=1, abort_ms=100,
+                         extra_env={"LMCACHE_CHUNK_SIZE": "256",
+                                    "PR_CHECKS_READ_WAIT": "1"})
+    finally:
+        srv.shutdown()
+    out = p.stdout + p.stderr
+    m = re.search(r"calibration: (\d+) prompt_tokens", out)
+    assert m and int(m.group(1)) < 256, (
+        "probe must be sub-chunk for this scenario to be meaningful:\n" + out[-600:])
+    assert "warmup is INCOMPLETE" not in out, (
+        "the r34 chunk-summing gate must PASS here (the probe and the T1\n"
+        "repeat are not required to store anything new):\n" + out[-800:])
+    assert "C result:" in out, out[-800:]
 
 
 # ============================================================

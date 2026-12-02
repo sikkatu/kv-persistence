@@ -126,10 +126,13 @@ class _Stub(BaseHTTPRequestHandler):
         except Exception:
             pass
         # r34 T0.1: the pinned vLLM rejects top_logprobs>0 without logprobs=true
+        # r34 reviewer fix: the vLLM rule is one-directional -- 400 only when
+        # top_logprobs is > 0 or == -1 WITHOUT logprobs=true. A request with
+        # logprobs=true but no top_logprobs, or with neither, is ACCEPTED.
         if self.strict_vllm:
             _tl = body.get("top_logprobs") if isinstance(body, dict) else None
             _l = body.get("logprobs") if isinstance(body, dict) else None
-            if (_tl is not None and not (_l is True)) or (_l is True and _tl not in (1, None)):
+            if (isinstance(_tl, int) and (_tl > 0 or _tl == -1)) and (_l is not True):
                 self._err(400, "when using `top_logprobs`, `logprobs` must be set to true.",
                           typ="BadRequestError", param="top_logprobs")
                 return
