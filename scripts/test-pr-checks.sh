@@ -38,7 +38,7 @@ _kvp_load_env "$ROOT"
 # not a hardware proof; see the same rule in restart-lib.sh).
 TEST_MODE_VARS=""
 for _v in PR_CHECKS_SKIP_RESTART PR_CHECKS_ROUNDS PR_CHECKS_SETTLE \
-          PR_CHECKS_ABORT_MAX_MS PR_CHECKS_MIN_EARLY_ABORT_PCT; do
+          PR_CHECKS_ABORT_MAX_MS PR_CHECKS_ABORT_MIN_MS PR_CHECKS_MIN_EARLY_ABORT_PCT; do
   if [ -n "${!_v:-}" ]; then
     TEST_MODE_VARS="$TEST_MODE_VARS $_v"
   fi
@@ -93,6 +93,8 @@ export API
 C_ROUNDS="${PR_CHECKS_ROUNDS:-30}"
 C_SETTLE="${PR_CHECKS_SETTLE:-60}"
 C_ABORT_MAX_MS="${PR_CHECKS_ABORT_MAX_MS:-400}"
+C_ABORT_MIN_MS="${PR_CHECKS_ABORT_MIN_MS:-20}"   # r34 R10: no 0-ms "aborts" that never reach the server
+[ "$C_ABORT_MIN_MS" -le "$C_ABORT_MAX_MS" ] || C_ABORT_MIN_MS="$C_ABORT_MAX_MS"
 MIN_EARLY_PCT="${PR_CHECKS_MIN_EARLY_ABORT_PCT:-50}"
 # ---- paths: OUTDIR for evidence, timestamped report + latest copy (R8) -----
 OUTDIR="${PR_CHECKS_OUTDIR:-${KVP_LIVE_DIR:-$ROOT/live}/pr-checks-$(date -u +%Y%m%dT%H%M%SZ)}"
@@ -127,8 +129,6 @@ trap _kvp_clean_report EXIT
 LOG="${KVP_CACHE_ROOT:-/var/lib/kv-persistence/l2}/lmcache-server.log"
 if [ -f "$LOG" ]; then M0="$(wc -c < "$LOG")"; else M0=0; fi
 D_MARK=0
-SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-mimo-pro}"
-export SERVED_MODEL_NAME
 ENG_SINCE=""
 eng_since_now(){ ENG_SINCE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; }
 log_since(){ docker logs --since "$ENG_SINCE" "$CONTAINER" 2>&1 || true; }
@@ -150,48 +150,103 @@ api_ok || { echo "ERROR: the engine API at $API did not answer /v1/models." >&2
   echo "Wait until the stack is ready, then rerun:" >&2
   echo "  bash scripts/test-pr-checks.sh" >&2
   exit 1; }
+# r34 R6: the model id comes from the RUNNING engine (/v1/models). An exported
+# SERVED_MODEL_NAME must be one of the served ids; without it exactly one id
+# must be served. A blind "mimo-pro" default produced 404s on renamed deployments.
+MODEL_ID="$(KVP_URL="$API" KVP_WANT="${SERVED_MODEL_NAME:-}" python3 - <<'PYEOF'
+import json,os,sys,urllib.request
+req=urllib.request.Request(os.environ["KVP_URL"]+"/v1/models",
+    headers={"Authorization":"Bearer "+os.environ["KVP_KEY"]})
+with urllib.request.urlopen(req,timeout=10) as r:
+    ids=[m.get("id") for m in (json.loads(r.read()).get("data") or [])]
+want=os.environ.get("KVP_WANT","")
+if want:
+    if want in ids:
+        print(want); sys.exit(0)
+    sys.stderr.write("SERVED_MODEL_NAME=%s is not served; /v1/models lists: %s\n" % (want, ", ".join(map(str,ids))))
+    sys.exit(3)
+if len(ids)==1:
+    print(ids[0]); sys.exit(0)
+sys.stderr.write("/v1/models lists %d ids (%s) -- export SERVED_MODEL_NAME to pick one\n" % (len(ids), ", ".join(map(str,ids))))
+sys.exit(4)
+PYEOF
+)" || { echo "ERROR: cannot resolve the served model name (see the line above)." >&2; exit 1; }
+SERVED_MODEL_NAME="$MODEL_ID"
+export SERVED_MODEL_NAME
+echo "  served model: $SERVED_MODEL_NAME"
 # chat(): non-stream single-turn probe. The prompt travels via FILE (argv is
 # capped at 128 KiB and world-readable); answer + usage land in <path>.json.
 chat(){ # chat <out.json> <prompt-file> <phase> [max_tokens] [logprobs]
   local out="$1" pfile="$2" phase="$3" mt="${4:-64}" lp="${5:-false}"
   KVP_URL="$API" KVP_PFILE="$pfile" KVP_OUT="$out" KVP_PHASE="$phase" \
-  KVP_MT="$mt" KVP_LP="$lp" python3 - <<'PYEOF' 2>/dev/null
-import json,os,sys,urllib.request
+  KVP_MT="$mt" KVP_LP="$lp" python3 - <<'PYEOF'
+import json,os,sys,urllib.request,urllib.error
 api=os.environ["KVP_URL"]
 prompt=open(os.environ["KVP_PFILE"]).read()
-body=json.dumps({
-  "model":os.environ.get("SERVED_MODEL_NAME","mimo-pro"),
+phase=os.environ.get("KVP_PHASE","")
+errf=os.environ["KVP_OUT"]+".err"
+try:
+    os.remove(errf)
+except OSError:
+    pass
+req_obj={
+  "model":os.environ["SERVED_MODEL_NAME"],
   "messages":[{"role":"user","content":prompt}],
   "max_tokens":int(os.environ["KVP_MT"]),
   "temperature":0,"seed":0,"stream":False,
-  "logprobs": os.environ["KVP_LP"]=="true","top_logprobs":1,
-  "metadata":{"phase": os.environ.get("KVP_PHASE","")},
-}).encode()
+  "metadata":{"phase": phase},
+}
+# r34 R1: vLLM (pinned 8e2beaa3) REJECTS top_logprobs>0 without logprobs=true
+# with HTTP 400 ("when using `top_logprobs`, `logprobs` must be set to true.")
+# -- send the pair only together, never top_logprobs alone.
+if os.environ["KVP_LP"]=="true":
+    req_obj["logprobs"]=True
+    req_obj["top_logprobs"]=1
+body=json.dumps(req_obj).encode()
 req=urllib.request.Request(api+"/v1/chat/completions",data=body,
   headers={"Authorization":"Bearer "+os.environ["KVP_KEY"],
            "Content-Type":"application/json"})
+def _fail(msg):
+    # r34 R2: the cause is never hidden -- saved next to the answer file and
+    # printed on stderr (no key: the request headers are never printed).
+    open(errf,"w").write(msg+"\n")
+    sys.stderr.write("chat[%s]: %s\n" % (phase, msg))
+    sys.exit(1)
 try:
     with urllib.request.urlopen(req,timeout=3600) as r:
         o=json.loads(r.read())
     ch=o.get("choices",[{}])[0]
-    txt=(ch.get("message") or {}).get("content") or ""
+    msg=ch.get("message") or {}
+    txt=msg.get("content") or ""
+    # r34 R5: --reasoning-parser mimo moves the thinking into `reasoning`
+    # (older builds: reasoning_content); with a short max_tokens `content`
+    # is often EMPTY -- keep both so word-level fallbacks see real text.
+    rsn=msg.get("reasoning") or msg.get("reasoning_content") or ""
     toks=[]
     lp=ch.get("logprobs")
     if isinstance(lp,dict):
         toks=[(c.get("token") or "") for c in (lp.get("content") or [])]
     usage=o.get("usage") or {}
     open(os.environ["KVP_OUT"],"w").write(json.dumps({
-        "text":txt,"tokens":toks,
+        "text":txt,"reasoning":rsn,"tokens":toks,
         "completion_tokens":usage.get("completion_tokens"),
         "prompt_tokens":usage.get("prompt_tokens"),
         "cached_tokens":(usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
     }))
     print(txt)
+except urllib.error.HTTPError as e:
+    try:
+        detail=e.read(4000).decode("utf-8","replace")
+    except Exception:
+        detail=""
+    _fail("HTTP %s %s: %s" % (e.code, e.reason, " ".join(detail.split())[:600]))
 except Exception as e:
-    import traceback; traceback.print_exc(file=sys.stderr)
-    sys.exit(1)
+    _fail("%s: %s" % (type(e).__name__, e))
 PYEOF
 }
+chat_err(){ head -c 600 "$1.err" 2>/dev/null | tr '\n' ' ' || true; }
+json_get(){ python3 -c 'import json,sys;v=json.load(open(sys.argv[1])).get(sys.argv[2]);print(v if v is not None else 0)' "$1" "$2"; }
+log_size(){ if [ -f "$LOG" ]; then wc -c < "$LOG"; else echo 0; fi; }
 # abort_stream(): ONE streaming request, CLIENT aborts at a real DEADLINE
 # (r32.1 R3): the abort is deadline-driven and independent of the response
 # -- it fires even if the server has sent NO headers yet (the old
@@ -222,7 +277,7 @@ sock=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
 sock.setblocking(False)                  # r32.2: neither connect nor send may
                                          # exceed the deadline by blocking
 phase="connect"
-got=0; buf=b""; hdr_end=-1       # r32.2: defined up front -- any phase may exit early
+got=0; buf=b""; hdr_end=-1; sent=0   # r32.2: defined up front -- any phase may exit early
 try:
     try:
         sock.connect((u.hostname,u.port))
@@ -248,6 +303,7 @@ try:
         if w:
             n=sock.send(out[:65536])
             out=out[n:]
+    sent=1                                # r34 R10: the WHOLE request reached the socket
     phase="read"
     while True:
         left=deadline-time.monotonic()
@@ -283,7 +339,7 @@ headers_seen=1 if hdr_end>=0 else 0
 # token chunk) -- Starlette sends `http.response.start` headers before the
 # first chunk, so headers alone prove nothing about the retrieve. An abort is
 # early ONLY when zero body bytes arrived before the close.
-early=1 if got<=0 else 0
+early=1 if (got<=0 and sent) else 0     # r34 R10: never-sent requests are not early aborts
 ms_close=(closed-t0)*1000.0
 over=ms_close-win*1000.0
 # r32.2 R3: an abort that closed LATER than its window plus tolerance is
@@ -293,8 +349,8 @@ late=1 if over > tol*1000.0 else 0
 if late:
     early=0
 with open(os.environ["KVP_AF"],"a") as fh:
-    fh.write("ABRT before_first_byte=%d ms=%.0f body_bytes=%d late=%d headers_seen=%d\n"
-             % (early,ms_close,got,late,headers_seen))
+    fh.write("ABRT before_first_byte=%d ms=%.0f body_bytes=%d sent=%d late=%d headers_seen=%d\n"
+             % (early,ms_close,got,sent,late,headers_seen))
 print("ABRT early=%d late=%d headers_seen=%d" % (early,late,headers_seen))
 PYEOF
 }
@@ -372,9 +428,12 @@ use_tokens=all(_have)
 def maybe(x):
     if use_tokens:
         return x.get("tokens") or [], "token"
-    return (x.get("text") or "").split(), "word"
+    return ((x.get("reasoning") or "")+" "+(x.get("text") or "")).split(), "word"
 a,kind=maybe(t0); b,_=maybe(t1); c,_=maybe(t2)
 THR=32 if kind=="token" else 24
+if not a and not b and not c:
+    print(f"| {tag} | {pt} | 0 {kind}s | nothing to compare (empty answers, no logprobs) | INCONCLUSIVE |")
+    raise SystemExit(0)
 def firstdiff(x,y):
     n=min(len(x),len(y))
     for i in range(n):
@@ -395,134 +454,133 @@ else:
 PYEOF
 }
 # ---------------------------------------------------------------------------
-# prompt generation (R6a/R6b): the unique marker goes at the BEGINNING so T0
-# is cold on every run; the LENGTH is calibrated by usage.prompt_tokens from
-# a live answer (chars are not tokens) against the model's sliding_window
-# (2x) or, without that field, 4x the LMCache chunk size from the config.
+# r34 R7/R8/R9: token targets and prompt sizing.
+#  * LMC_CHUNK is ALWAYS required (the warm-up gate counts stored chunks).
+#  * D target = max(2 x sliding_window, 4 x chunk); the model config comes from
+#    the shared _kvp_resolve_model_dir (the old find in live/ + configs/ never
+#    found the HF config.json).
+#  * Prompts are sized in CHARACTERS from a float chars/token rate (milli-chars
+#    per token, no integer truncation), sent ONCE, verified against the real
+#    usage.prompt_tokens and rebuilt ONCE scaled by the measured rate.
 # ---------------------------------------------------------------------------
-# token target from sliding_window / chunk (the report keeps which one)
-D_TARGET_SRC=""; D_TOKEN_TARGET=0
-MODEL_CFG="$(find "$ROOT/live" "$ROOT/configs" -name 'config.json' -print 2>/dev/null | head -1 || true)"
+LMC_CHUNK="${LMCACHE_CHUNK_SIZE:-}"
+[ -z "$LMC_CHUNK" ] && LMC_CHUNK="$(grep -h '^LMCACHE_CHUNK_SIZE=' "$ROOT/live"/*.env "$ROOT/configs"/*/*.env 2>/dev/null | head -1 | sed 's/.*=//' | tr -d '[:space:]' || true)"
+if [ -z "$LMC_CHUNK" ] || ! [ "$LMC_CHUNK" -gt 0 ] 2>/dev/null; then
+  INCONC "cannot determine the LMCache chunk size (LMCACHE_CHUNK_SIZE not set, not found in live/*.env or configs/*/*.env) -- the D token target and the warm-up gate are unknown, recovery cannot be validated"
+fi
+D_TOKEN_TARGET=$(( LMC_CHUNK * 4 ))
+D_TARGET_SRC="4 x lmc_chunk ($LMC_CHUNK)"
+MODEL_CFG=""
+_md="$(_kvp_resolve_model_dir "$ROOT" 2>/dev/null || true)"
+[ -n "$_md" ] && [ -f "$_md/config.json" ] && MODEL_CFG="$_md/config.json"
 D_SW=""
-if [ -n "$MODEL_CFG" ] && grep -q '"sliding_window"' "$MODEL_CFG" 2>/dev/null; then
-  D_SW="$(python3 - "$MODEL_CFG" <<'PYEOF'
+if [ -n "$MODEL_CFG" ]; then
+  D_SW="$(python3 - "$MODEL_CFG" <<'PYEOF' || true
 import json,sys
-print(json.load(open(sys.argv[1])).get("sliding_window") or "")
+c=json.load(open(sys.argv[1]))
+tc=c.get("text_config") or {}
+for k in ("sliding_window","sliding_window_size"):
+    v=c.get(k, tc.get(k))
+    if isinstance(v,int) and v>0:
+        print(v); break
 PYEOF
 )"
 fi
-if [ -n "$D_SW" ] && [ "$D_SW" != "None" ] && [ "$D_SW" -gt 0 ] 2>/dev/null; then
+if [ -n "$D_SW" ] && [ $(( D_SW * 2 )) -gt "$D_TOKEN_TARGET" ]; then
   D_TOKEN_TARGET=$(( D_SW * 2 ))
-  D_TARGET_SRC="2 x sliding_window ($D_SW)"
+  D_TARGET_SRC="2 x sliding_window ($D_SW from $MODEL_CFG)"
+elif [ -n "$D_SW" ]; then
+  D_TARGET_SRC="$D_TARGET_SRC (> 2 x sliding_window $D_SW from $MODEL_CFG)"
 else
-  D_CHUNK="${LMCACHE_CHUNK_SIZE:-}"
-  [ -z "$D_CHUNK" ] && D_CHUNK="$(grep -h 'LMCACHE_CHUNK_SIZE=' "$ROOT/live"/*.env "$ROOT/configs"/*/*.env 2>/dev/null | head -1 | sed 's/.*=//' | tr -d '[:space:]' || true)"
-  # r32.1 R6: NO hardcoded fallback -- if the chunk size cannot be obtained
-  # from configuration, the token target is unknown and D is INCONCLUSIVE.
-  if [ -z "$D_CHUNK" ] || ! [ "$D_CHUNK" -gt 0 ] 2>/dev/null; then
-    INCONC "cannot determine the LMCache chunk size (LMCACHE_CHUNK_SIZE not set, not found in live/*.env or configs/*/*.env, no sliding_window in the model config) -- the D token target is unknown, recovery cannot be validated"
-  fi
-  D_TOKEN_TARGET=$(( D_CHUNK * 4 ))
-  D_TARGET_SRC="4 x lmc_chunk ($D_CHUNK)"
+  D_TARGET_SRC="$D_TARGET_SRC (model config.json: ${MODEL_CFG:-not found via _kvp_resolve_model_dir}, no sliding_window)"
 fi
 echo "  D token target: $D_TOKEN_TARGET tokens ($D_TARGET_SRC, from prompt_tokens)"
-# ---------------------------------------------------------------------------
-# WARMUP (R2): one long unique prefix per C round (unique at the FIRST word,
-# so every run is cold), sent exactly once; the D prompts T0+T1 too. Then
-# the one full restart (R1) -- after it every prefix lives on DISK only.
-# ---------------------------------------------------------------------------
 echo "== WARMUP: $C_ROUNDS unique prefixes + D prompts (T0/T1) =="
 eng_since_now
-W_MARK=0
-if [ -f "$LOG" ]; then W_MARK="$(wc -c < "$LOG")"; fi
-mk_prefix(){ # mk_prefix <idx> <nwords> <outfile>  (marker at the START)
-  KVP_IDX="$1" KVP_N="$2" KVP_OUT="$3" python3 - <<'PYEOF'
+W_MARK="$(log_size)"
+mk_prefix(){ # mk_prefix <idx> <target-chars> <outfile>  (unique marker at the START)
+  KVP_IDX="$1" KVP_CHARS="$2" KVP_OUT="$3" python3 - <<'PYEOF'
 import os
-idx=os.environ["KVP_IDX"]
-n=int(os.environ["KVP_N"])
-body=("sikkatu body %s. " % idx)*max(1,n//6)
-open(os.environ["KVP_OUT"],"w").write(
-  f"RUN{idx}-{os.urandom(8).hex()[:8]} tag-unique-start. "
-  f"Task background: {body}Remember this text.\n"
-  f"Q: short note {idx}.")
+idx=os.environ["KVP_IDX"]; target=int(os.environ["KVP_CHARS"])
+head=f"RUN{idx}-{os.urandom(4).hex()} tag-unique-start. Task background: "
+tail=f"Remember this text.\nQ: short note {idx}."
+unit="sikkatu body %s. " % idx
+reps=max(1,-(-(target-len(head)-len(tail))//len(unit)))
+open(os.environ["KVP_OUT"],"w").write(head+unit*reps+tail)
 PYEOF
 }
-# one probe to learn bytes-per-token, then size every prompt by prompt_tokens
+# calibration probe (NOT counted by the warm-up gate -- it only measures the rate)
 PROBE="$OUTDIR/w-probe.txt"
-mk_prefix 0 240 "$PROBE"
-chat "$OUTDIR/w-probe.json" "$PROBE" warmup || INCONC "the warm-up probe request failed -- is the engine healthy?"
-PT="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("prompt_tokens") or 0)' "$OUTDIR/w-probe.json")"
+mk_prefix 0 2000 "$PROBE"
+chat "$OUTDIR/w-probe.json" "$PROBE" warmup 16 >/dev/null \
+  || INCONC "the warm-up probe request failed: $(chat_err "$OUTDIR/w-probe.json")"
+PT="$(json_get "$OUTDIR/w-probe.json" prompt_tokens)"
 [ "${PT:-0}" -gt 0 ] || INCONC "usage.prompt_tokens is missing from the engine answer -- cannot calibrate prompt length in tokens at all (R6a)"
 BYTES="$(wc -c < "$PROBE")"
-PER_TOK=$(( BYTES / PT ))
-[ "$PER_TOK" -ge 1 ] || PER_TOK=1
-echo "  calibration: $PT prompt_tokens for $BYTES chars -> ~$PER_TOK chars/token"
-# C prefixes: sized 1x the token target (r33: the old "2x" comment was wrong --
-# the formula gives ~(2*D_TOKEN_TARGET*PER_TOK)/6 words = ~2x chars = ~2x tokens,
-# so this IS roughly 2x; the D prompts below used the same formula WITHOUT the
-# PER_TOK factor and came out ~1x -- that was the r33 R1 blocker).
-C_NWORDS=$(( (D_TOKEN_TARGET * 2 * PER_TOK) / 6 + 240 ))
+CPT_M=$(( BYTES * 1000 / PT ))          # milli-chars per token (2.7 chars/token -> 2700)
+[ "$CPT_M" -ge 500 ] || CPT_M=500
+echo "  calibration: $PT prompt_tokens for $BYTES chars -> $(( CPT_M / 1000 )).$(printf '%03d' $(( CPT_M % 1000 ))) chars/token"
+SP_PT=0; SP_REBUILDS=0
+size_prompt(){ # size_prompt <idx> <target-tokens> <prompt-file> <out.json> <phase> <label>
+  # Result in the GLOBAL SP_PT (no $(...): INCONC must exit the MAIN shell).
+  local idx="$1" tgt="$2" pf="$3" out="$4" phase="$5" label="$6" chars attempt=0 pt
+  chars=$(( tgt * CPT_M * 125 / 100 / 1000 ))
+  while :; do
+    attempt=$(( attempt + 1 ))
+    mk_prefix "$idx-$attempt" "$chars" "$pf"
+    chat "$out" "$pf" "$phase" 64 true >/dev/null \
+      || INCONC "$label request failed: $(chat_err "$out")"
+    pt="$(json_get "$out" prompt_tokens)"
+    if [ "${pt:-0}" -ge "$tgt" ]; then SP_PT="$pt"; return 0; fi
+    if [ "$attempt" -ge 2 ]; then
+      INCONC "$label is undersized after a rebuild: got ${pt} prompt_tokens, target $tgt ($D_TARGET_SRC) -- the prompt is NOT longer than the window (recovery is not exercised), D cannot be validated"
+    fi
+    echo "  $label undersized (got ${pt}, target $tgt) -- rebuilding once"
+    SP_REBUILDS=$(( SP_REBUILDS + 1 ))
+    [ "${pt:-0}" -gt 0 ] || pt=1
+    chars=$(( chars * tgt * 12 / 10 / pt ))
+  done
+}
+# WARMUP-C: each prefix is sent exactly ONCE at its final size, with logprobs
+# (the round-1 answer is the token-level "before" for the post-C comparison).
+C_PTS=""
 for k in $(seq 1 "$C_ROUNDS"); do
-  mk_prefix "$k" "$C_NWORDS" "$OUTDIR/c-prefix-$k.txt"
+  size_prompt "$k" "$D_TOKEN_TARGET" "$OUTDIR/c-prefix-$k.txt" "$OUTDIR/w-c-$k.json" warmup "C prefix $k"
+  C_PTS="$C_PTS $SP_PT"
 done
-# WARMUP-C: each prefix is warmed exactly ONCE (r32.1 R2: prefix 1 used to be
-# sent twice -- once as the quiet probe and once as round 1). The before-answer
-# for the post-C comparison comes from the SAME single round-1 warm-up reply.
-for k in $(seq 1 "$C_ROUNDS"); do
-  chat "$OUTDIR/w-c-$k.json" "$OUTDIR/c-prefix-$k.txt" warmup 64 >/dev/null \
-    || INCONC "warm-up request (prefix $k) failed"
-done
-C_BEFORE="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["text"])' "$OUTDIR/w-c-1.json")"
-# WARMUP-D: D prompts T0+T1 (unique marker at the START -> T0 is cold here)
-# r33 R1: the D prompts are sized with the SAME PER_TOK calibration as the C
-# prefixes (the old formula gave ~570-690 tokens for a 1024 target -- almost
-# every run ended D INCONCLUSIVE). Each prompt is verified against the REAL
-# usage.prompt_tokens and rebuilt ONCE if undersized; a second miss is
-# INCONCLUSIVE with the numbers.
+# WARMUP-D: T0 (cold, unique marker at the START) + T1 (same prompt)
 D_PTS=""
 for i in 1 2 3; do
-  attempt=0
-  while :; do
-    attempt=$((attempt + 1))
-    if [ "$attempt" -eq 1 ]; then
-      # target chars = target tokens x (chars/token) x 1.25 headroom, at least
-      # the old 240 words of body filler so the prompt is a real prefix.
-      # (r33 fix: computed ONCE -- a rebuild must SCALE D_NWORDS, not have it
-      # reset by this formula every loop iteration.)
-      D_NWORDS=$(( (D_TOKEN_TARGET * PER_TOK * 5 / 4) / 6 + 240 ))
-    fi
-    mk_prefix "D$i-$attempt" "$D_NWORDS" "$OUTDIR/d-$i-prompt.txt"
-    chat "$OUTDIR/d-$i-t0.json" "$OUTDIR/d-$i-prompt.txt" d0 64 true >/dev/null \
-      || INCONC "D T0 request $i failed"
-    _pt="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("prompt_tokens") or 0)' "$OUTDIR/d-$i-t0.json")"
-    if [ "${_pt:-0}" -ge $(( D_TOKEN_TARGET * 11 / 10 )) ]; then
-      break
-    fi
-    if [ "$attempt" -ge 2 ]; then
-      INCONC "D prompt $i is undersized after a rebuild: got ${_pt} prompt_tokens, target $D_TOKEN_TARGET ($D_TARGET_SRC) -- the prompt is NOT longer than the window (recovery is not exercised), D cannot be validated"
-    fi
-    echo "  D prompt $i undersized (got ${_pt}, target $D_TOKEN_TARGET) -- rebuilding once"
-    _div="${_pt:-0}"; [ "$_div" -gt 0 ] || _div=1
-    D_NWORDS=$(( D_NWORDS * (D_TOKEN_TARGET * 12 / 10) / _div + 240 ))
-  done
+  size_prompt "D$i" "$D_TOKEN_TARGET" "$OUTDIR/d-$i-prompt.txt" "$OUTDIR/d-$i-t0.json" d0 "D prompt $i"
+  _pt="$SP_PT"
   chat "$OUTDIR/d-$i-t1.json" "$OUTDIR/d-$i-prompt.txt" d1 64 true >/dev/null \
-    || INCONC "D T1 request $i failed"
+    || INCONC "D T1 request $i failed: $(chat_err "$OUTDIR/d-$i-t1.json")"
   D_PTS="$D_PTS $_pt"
 done
-echo "  warm-up done; waiting for L2 store events (up to 120s)..."
-# r32.1 R2/r33 R3: the FULL expected number of successful stores must be seen,
-# not merely "> 0". T1 re-sends the T0 prompt and may NOT produce a new store
-# (prefix already in L2), so only UNIQUE prompts count: 1 probe + C_ROUNDS
-# prefixes + 3 D T0. T1 is intentionally NOT counted.
-WARMUP_EXPECT=$(( C_ROUNDS + 4 ))
-STORES=0
+# r34 R8: the gate counts STORED CHUNKS (sum of "N succeeded"), not events.
+# Lower bound = sum over the FINAL C/D prompts of floor((prompt_tokens-1)/chunk);
+# the probe and the undersized first attempts are not required (they may or may
+# not store -- a sub-chunk probe stores nothing at all).
+l2_stored_keys(){ # sum of succeeded keys in "L2 store completed" lines since a mark
+  srv_since "$1" | grep -aoE 'L2 store completed: adapter [0-9]+, [0-9]+ succeeded, 0 failed' \
+    | awk '{ s += $6 } END { print s + 0 }' || true
+}
+WARMUP_KEYS_MIN=0
+for _p in $C_PTS $D_PTS; do
+  WARMUP_KEYS_MIN=$(( WARMUP_KEYS_MIN + (_p - 1) / LMC_CHUNK ))
+done
+echo "  warm-up done; waiting for >= $WARMUP_KEYS_MIN stored chunks in L2 (up to 120s)..."
+STORED=0
 for w in $(seq 1 24); do
-  STORES="$(l2_stores_ok "$W_MARK")"
-  [ "${STORES:-0}" -ge "$WARMUP_EXPECT" ] && break
+  STORED="$(l2_stored_keys "$W_MARK")"
+  [ "${STORED:-0}" -ge "$WARMUP_KEYS_MIN" ] && break
   sleep 5
 done
-echo "  L2 store success events after warm-up: $STORES"
-[ "${STORES:-0}" -ge "$WARMUP_EXPECT" ] || INCONC "only $STORES of $WARMUP_EXPECT expected L2 store events after the warm-up -- the warmup is INCOMPLETE, disk retrieve cannot be proven later (note: if LMCACHE_LOG_LEVEL is not DEBUG the store-completion lines may not appear in the log at all -- check that first)"
+echo "  L2 chunks stored after warm-up: $STORED (minimum $WARMUP_KEYS_MIN)"
+if [ "$(l2_failures "$W_MARK")" != "0" ]; then
+  INCONC "L2 store FAILURES during the warm-up (kvp_scan_l2_failures) -- the disk path is broken before the PR checks even start; fix L2 first (bash scripts/kvp status)"
+fi
+[ "${STORED:-0}" -ge "$WARMUP_KEYS_MIN" ] || INCONC "only $STORED of >= $WARMUP_KEYS_MIN expected chunks were stored to L2 after the warm-up -- the warmup is INCOMPLETE, disk retrieve cannot be proven later (note: if LMCACHE_LOG_LEVEL is not DEBUG the store-completion lines may not appear in the log at all -- check that first)"
 # ---- ONE full restart (R1) -- after it the prefixes live on DISK only -----
 echo "== FULL RESTART (engine first, then cache -- round 46 order) =="
 if [ "${PR_CHECKS_SKIP_RESTART:-0}" = "1" ]; then
@@ -556,7 +614,7 @@ C_LAUNCHED=0            # r32.1 R7: REAL abort launches, counted per spawn
 for round in $(seq 1 "$C_ROUNDS"); do
   pids=()
   for k in 1 2 3 4; do
-    ms=$(( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % (C_ABORT_MAX_MS + 1) ))
+    ms=$(( C_ABORT_MIN_MS + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % (C_ABORT_MAX_MS - C_ABORT_MIN_MS + 1) ))
     abort_stream "$OUTDIR/c-prefix-$round.txt" "$ms" "$AF" >/dev/null 2>/dev/null &
     pids+=("$!")
     C_LAUNCHED=$((C_LAUNCHED + 1))   # r32.1 R7: count REAL launches, not just the plan
@@ -580,6 +638,8 @@ C_LATE="${C_LATE:-0}"
 # arrived (headers alone say nothing -- Starlette sends them before the first
 # SSE chunk).
 C_HDRSEEN="$(grep -c ' headers_seen=1$' "$AF" 2>/dev/null || true)"
+C_NOTSENT="$(grep -c ' sent=0 ' "$AF" 2>/dev/null || true)"     # r34 R10
+C_NOTSENT="${C_NOTSENT:-0}"
 C_HDRSEEN="${C_HDRSEEN:-0}"
 C_DIST=0
 [ "$C_TOTAL" -gt 0 ] && C_DIST=$(( C_EARLY * 100 / C_TOTAL ))
@@ -601,6 +661,10 @@ fi
 # (r32.2 R3) a late abort is INVALID timing evidence: a stream that connected
 # or transmitted past its window proves nothing about the retrieve, so any
 # late abort invalidates the whole early-abort proof -> INCONCLUSIVE.
+if [ "${C_NOTSENT:-0}" -gt 0 ]; then
+  C_NOTES="$C_NOTES
+- $C_NOTSENT of $C_TOTAL aborts closed BEFORE the request was fully sent (never reached the server) -- counted as NOT early"
+fi
 if [ "${C_LATE:-0}" -gt 0 ]; then
   C_VERDICT="INCONCLUSIVE"; C_NOTES="$C_NOTES
 - $C_LATE of $C_TOTAL aborts closed AFTER their deadline tolerance (delayed connect or stalled transmission) -- their timing is invalid, the early-abort proof cannot stand"
@@ -639,12 +703,25 @@ elif [ "$C_RUN" != "0" ] || [ "$C_WAIT" != "0" ]; then
   C_VERDICT="FAIL"; C_NOTES="$C_NOTES
 - stuck requests ${C_SETTLE}s after the aborts: running=$C_RUN waiting=$C_WAIT (must be 0 0)"
 fi
-chat "$OUTDIR/c-after.json" "$OUTDIR/c-prefix-1.txt" cafter 16 >/dev/null \
-  || PA C "the post-scenario plain request failed"
-C_AFTER="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["text"])' "$OUTDIR/c-after.json")"
-if [ "$C_AFTER" != "$C_BEFORE" ]; then
+# r34 R3: the "after" request uses the SAME max_tokens (64) and logprobs as the
+# warm-up "before" (w-c-1.json) and is compared token-level with the D window
+# (FAIL inside 32 tokens, WARN later) -- the old 16-vs-64 string compare was a
+# guaranteed false FAIL, and with --reasoning-parser both `content`s can be
+# EMPTY (a guaranteed false PASS).
+C_CMP=""
+if chat "$OUTDIR/c-after.json" "$OUTDIR/c-prefix-1.txt" cafter 64 true >/dev/null; then
+  C_CMP="$(d_compare "c-prefix-1" "$OUTDIR/w-c-1.json" "$OUTDIR/w-c-1.json" "$OUTDIR/c-after.json" "$(json_get "$OUTDIR/w-c-1.json" prompt_tokens)")"
+  case "$C_CMP" in
+    *"| FAIL |"*) C_VERDICT="FAIL"; C_NOTES="$C_NOTES
+- the plain answer CHANGED after the abort series inside the fail window: $C_CMP" ;;
+    *"| INCONCLUSIVE |"*) [ "$C_VERDICT" = "PASS" ] && C_VERDICT="INCONCLUSIVE"; C_NOTES="$C_NOTES
+- before/after answers are both empty and carry no logprobs -- nothing to compare" ;;
+    *"| WARN |"*) C_NOTES="$C_NOTES
+- the answer diverged after the abort series LATE (possible numeric drift): $C_CMP" ;;
+  esac
+else
   C_VERDICT="FAIL"; C_NOTES="$C_NOTES
-- the plain answer CHANGED after the abort series (before: $(printf '%.60s' "$C_BEFORE")...; after: $(printf '%.60s' "$C_AFTER")...)"
+- the post-scenario plain request failed: $(chat_err "$OUTDIR/c-after.json")"
 fi
 echo "  C result: $C_VERDICT (aborts $C_LINES/$C_TOTAL, early $C_EARLY/$C_TOTAL after-byte $((C_TOTAL-C_EARLY)), disk reads $C_READS)"
 [ -n "$C_NOTES" ] && printf '%s\n' "$C_NOTES" | sed 's/^/  /' || true
@@ -659,7 +736,11 @@ echo "  C result: $C_VERDICT (aborts $C_LINES/$C_TOTAL, early $C_EARLY/$C_TOTAL 
 # ---------------------------------------------------------------------------
 echo "== SCENARIO D (#5972): incomplete-object recovery (T2 disk-backed) =="
 eng_since_now
-D_MARK="$M0"
+# r34 R4: D's disk evidence is measured PER T2 request from a mark taken right
+# before it -- the old D_MARK=$M0 (the post-restart mark) counted scenario C's
+# reads as D's and gave a false PASS when T2 read nothing from disk.
+D_MARK="$(log_size)"
+D_READS=0
 D_VERDICT="PASS"; D_NOTES=""; D_LINES=""
 D_PTS_ARR=($D_PTS)
 idx=0
@@ -670,22 +751,38 @@ for i in 1 2 3; do
     D_VERDICT="INCONCLUSIVE"; D_NOTES="$D_NOTES
 - prompt $i: only $pt prompt_tokens (target $D_TOKEN_TARGET) -- the prompt is NOT longer than the window, recovery is not exercised"
   fi
-  chat "$OUTDIR/d-$i-t2.json" "$OUTDIR/d-$i-prompt.txt" d2 64 true >/dev/null \
-    || PA D "T2 (disk-backed) request $i failed"
+  _m="$(log_size)"
+  if ! chat "$OUTDIR/d-$i-t2.json" "$OUTDIR/d-$i-prompt.txt" d2 64 true >/dev/null; then
+    D_VERDICT="FAIL"; D_NOTES="$D_NOTES
+- prompt $i: T2 (disk-backed) request failed: $(chat_err "$OUTDIR/d-$i-t2.json")"
+    continue
+  fi
+  _r=0
+  if [ "$D_SKIPPED" != "1" ]; then
+    for _s in $(seq 1 "${PR_CHECKS_READ_WAIT:-10}"); do
+      _r="$(l2_reads "$_m")"; [ "${_r:-0}" -gt 0 ] && break; sleep 1
+    done
+    if [ "${_r:-0}" -le 0 ]; then
+      [ "$D_VERDICT" = "FAIL" ] || D_VERDICT="INCONCLUSIVE"; D_NOTES="$D_NOTES
+- prompt $i: zero L2 prefetch-load events for its T2 -- this T2 did NOT come from disk, nothing was proven for it"
+    fi
+  fi
+  D_READS=$(( D_READS + ${_r:-0} ))
   line="$(d_compare "prompt-$i" "$OUTDIR/d-$i-t0.json" "$OUTDIR/d-$i-t1.json" "$OUTDIR/d-$i-t2.json" "$pt")"
   D_LINES="$D_LINES
 $line"
   case "$line" in
-    *FAIL*) D_VERDICT="FAIL"; D_NOTES="$D_NOTES
+    *"| FAIL |"*) D_VERDICT="FAIL"; D_NOTES="$D_NOTES
 - prompt $i: divergence inside the fail window (corrupt recovery)" ;;
-    *WARN*)
+    *"| INCONCLUSIVE |"*) [ "$D_VERDICT" = "FAIL" ] || D_VERDICT="INCONCLUSIVE"; D_NOTES="$D_NOTES
+- prompt $i: answers empty and without logprobs -- nothing to compare" ;;
+    *"| WARN |"*)
       [ "$D_VERDICT" = "PASS" ] && D_VERDICT="WARN"
       D_NOTES="$D_NOTES
 - prompt $i: later divergence -- possible numeric drift" ;;
   esac
 done
-D_READS="$(l2_reads "$D_MARK")"
-D_CACHED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("cached_tokens"))' "$OUTDIR/d-1-t2.json")"
+D_CACHED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("cached_tokens"))' "$OUTDIR/d-1-t2.json" 2>/dev/null || echo NA)"
 echo "  L2 disk-read events during D: $D_READS, cached_tokens (T2 #1): $D_CACHED"
 if [ "$D_SKIPPED" = "1" ]; then
   D_VERDICT="SKIPPED"; D_NOTES="$D_NOTES
@@ -733,13 +830,17 @@ SHA_5972="$(grep -A 10 '## PR #5972' "$ROOT/vendor/patches/lmcache/SOURCES.md" 2
   echo "- image label org.kvp.lmc-patch-4136: $(docker inspect -f '{{index .Config.Labels "org.kvp.lmc-patch-4136"}}' "$CONTAINER" 2>/dev/null || echo '<absent>')"
   echo "- image label org.kvp.lmc-patch-5972: $(docker inspect -f '{{index .Config.Labels "org.kvp.lmc-patch-5972"}}' "$CONTAINER" 2>/dev/null || echo '<absent>')"
   echo "- engine container: $CONTAINER"
-  echo "- requests: warm-up $((1 + C_ROUNDS)) + D T0/T1 x6 + D T2 x3 + C abort streams expected $((C_ROUNDS * 4)) / launched $C_LAUNCHED / metric lines $C_LINES + C before/after"
+  echo "- requests: probe 1 + C warm-up $C_ROUNDS + D T0/T1 x6 + undersized rebuilds $SP_REBUILDS + D T2 x3 + C abort streams expected $((C_ROUNDS * 4)) / launched $C_LAUNCHED / metric lines $C_LINES + C after 1"
+  echo "- calibration: $PT prompt_tokens / $BYTES chars (${CPT_M} milli-chars per token); C prefix tokens:$C_PTS"
+  echo "- L2 chunks stored in the warm-up: $STORED (minimum $WARMUP_KEYS_MIN, chunk $LMC_CHUNK)"
+  echo "- served model: $SERVED_MODEL_NAME"
   echo
   echo "## Scenario C (#4136, abort during a disk-backed retrieve)"
   echo
   echo "- result: **$C_VERDICT** (exit code: $([ "$C_VERDICT" = FAIL ] && echo 1 || { [ "$C_VERDICT" = INCONCLUSIVE ] && echo 5 || echo 0; }))"
   echo "- aborts: $C_LINES lines / $C_TOTAL sent, early (before first byte, on time): $C_EARLY ($C_DIST%), late (missed deadline): $C_LATE, after/into the body: $((C_TOTAL - C_EARLY - C_LATE))"
-  echo "- L2 disk-read events during C: $C_READS"
+  echo "- L2 disk-read events during C: $C_READS; aborts never sent: $C_NOTSENT"
+  [ -n "$C_CMP" ] && echo "- before/after (prefix 1): $C_CMP"
   [ -n "$C_NOTES" ] && printf '%s\n' "$C_NOTES"
   echo
   echo "## Scenario D (#5972, incomplete-object recovery)"

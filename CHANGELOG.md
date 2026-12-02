@@ -13,6 +13,77 @@ Runtime: pinned vLLM image (`@sha256:167ccd86…`) + **custom LMCache build**
 downstream patches for upstream PRs #4136 and #5972, see
 `docs/lmcache-build.md`); the old raw **LMCache 0.5.6** pin is replaced by this
 custom build. `requirements-lmcache.txt` now points at the derived image.
+### Round 34 (visible request errors, vLLM request contract, C before/after parity, per-T2 disk evidence, reasoning compare, model id, prompt sizing, chunk gate, sliding window, unsent aborts, C failure resilience, honest report)
+**Review (Dec 2, 2026, kv 24ff1de / recipes 273506d):** the run died on the very
+first request -- `chat()` always sent `top_logprobs:1`, even together with
+`logprobs:false`, and the pinned vLLM (`nightly-8e2beaa3`) rejects that pair
+with HTTP 400. The failure was invisible (`2>/dev/null` ate the traceback) and
+the message ("is the engine healthy?") pointed away from the cause. On a
+realistic stub all of R1-R12 were reproduced before the fixes.
+* **R1 (blocker -- request contract)**: `logprobs`/`top_logprobs` travel ONLY
+  together, and only on `lp=true` requests. The model id comes from
+  `/v1/models` (R6): an exported `SERVED_MODEL_NAME` must be one of the served
+  ids, else exactly one id must be served -- no hardcoded `mimo-pro` default
+  (a 404 on nulled deployments is no longer silent).
+* **R2 (blocker -- errors visible)**: `chat()` errors are saved to
+  `<out>.err` AND printed on stderr as `chat[<phase>]: HTTP <code> <reason>:
+  <first 600 chars of the body>` (never the request headers -- the key lives
+  there). Every `|| INCONC`/`|| PA` after a `chat` appends `$(chat_err ...)`.
+* **R3 (C before/after parity)**: the post-series request uses the SAME
+  `max_tokens 64` + `logprobs` as the warm-up "before" and is compared with
+  the D token window (`d_compare`, FAIL inside 32 tokens). The old 64-vs-16
+  string compare was a guaranteed false FAIL; with `--reasoning-parser mimo`
+  both `content`s could be empty -- a guaranteed false PASS. The
+  `the plain answer CHANGED` phrase is kept for the old tests.
+* **R4 (per-T2 disk evidence)**: `D_MARK` is taken right before the D loop
+  and an `_m` mark before EVERY T2; each T2 must show its own
+  `L2 prefetch load completed` events (polled up to `PR_CHECKS_READ_WAIT`).
+  Zero reads for prompt i -> D INCONCLUSIVE with the numbers. The old mark at
+  `M0` counted scenario C's reads as D's (a false PASS).
+* **R5 (reasoning compare)**: the compared text is `reasoning + content`
+  (r34 engine runs `--reasoning-parser mimo`; at 64 tokens `content` is often
+  empty). Empty answers on both sides -> `| ... | nothing to compare ... |
+  INCONCLUSIVE |`, never "identical".
+* **R6 (model id)**: from `/v1/models` (see R1); the wrong-name error lists
+  the served ids and exits 1.
+* **R7 (prompt sizing)**: prompts are sized in CHARACTERS from the float
+  chars-per-token rate (`CPT_M` in milli-chars, no integer truncation); one
+  `size_prompt` for C and D verifies the real `usage.prompt_tokens` against
+  the target and rebuilds ONCE scaled by the measured rate. The old formula
+  produced ~825 tokens for a 1024 target on every first attempt. C prefix
+  token counts (`C_PTS`) are now tracked and reported.
+* **R8 (warm-up gate = stored chunks)**: the gate sums the `N succeeded` keys
+  of `L2 store completed` lines since the warm-up mark and requires at least
+  `sum floor((pt_i - 1) / chunk)` over the FINAL C/D prompts (probe and
+  undersized attempts excluded -- a sub-chunk probe stores nothing at all).
+  The old event count passed only thanks to R7's extra undersized attempts.
+* **R9 (D token target)**: `max(2 x sliding_window, 4 x chunk)` with the model
+  `config.json` resolved via the shared `_kvp_resolve_model_dir` (the old
+  `find live/ configs/` never saw the HF config -- `sliding_window` was dead).
+  `sliding_window_size` and `text_config` fields are honored.
+* **R10 (unsent aborts are not early)**: `sent=0` until the WHOLE request hit
+  the socket; `early = 1` only for `got<=0 AND sent`. `PR_CHECKS_ABORT_MIN_MS`
+  (default 20) replaces 0-ms "aborts" that never reached the server. The ABRT
+  line gains `sent=` and the report `aborts never sent: N`.
+* **R11 (scenario-internal failures survive)**: a failed `c-after` -> C FAIL
+  with the `chat_err` cause; a failed T2 -> D FAIL + `continue`. Previously
+  both were `PA` (exit 1, no report, no scenario D).
+* **R12 (report)**: adds `served model:`, `calibration:` (rate + C prefix
+  tokens), `L2 chunks stored in the warm-up:`, `undersized rebuilds`,
+  `aborts never sent`, `before/after (prefix 1)`; `D_CACHED` no longer dies
+  when `d-1-t2.json` is missing.
+* Tests: stub T0 is now vLLM-shaped (strict `top_logprobs` contract, served
+  ids + 404, `honor_max_tokens`, chunk-based store keys, `reasoning`/empty
+  answers, `no_read_phases`, one-shot scripted failures, and a request
+  journal `requests.jsonl`); new `tests/unit/test_r34_regression.py`
+  (16 tests, incl. the seeded failure negatives from the T1 table); four old
+  tests updated per the T2 table WITHOUT weakening them (store counting ->
+  request journal, unsent-connect expectations, both spellings of the
+  warm-up progress line). Mutants M1-M11 + M3b/M5b all RED, each killed by
+  its listed test (M3b survives a token-only compare unless the drift is
+  proven through the reasoning word-fallback run).
+* Hardware run NOT yet performed -- "verified on hardware" is intentionally
+  absent from this entry until the run lands.
 ### Round 33 (D prompt calibration, "first byte" = first BODY byte, warmup gate, chunk-size grep, empty-report trap, local stalled connect)
 **Review (Nov 27, 2026, kv 4ef6a8d / recipes 273506d):** two blockers from r32
 (D-prompt undersized; early = before headers, not before the first body byte)

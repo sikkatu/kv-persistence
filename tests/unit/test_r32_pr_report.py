@@ -45,6 +45,23 @@ class _Stub(BaseHTTPRequestHandler):
     len_token_divisor = 0.0 # r33 R1: >0 -> prompt_tokens = ceil(len(prompt)/divisor)
                             # (modeles a real tokenizer; 2.7 is a common chars-per-token)
     stuck = "0 0"           # vllm:num_requests_{running,waiting}
+    chunk = 32              # r34 R8: LMCache chunk size -- a store line carries
+                            # floor(prompt_tokens/chunk) keys (0 -> no line)
+    # ---- r34 T0: the stub must behave like the PINNED vLLM (8e2beaa3) ----
+    strict_vllm = True      # T0.1: top_logprobs>0/-1 without logprobs=true ->
+                            # the exact vLLM 400 (the bug the whole round is about)
+    served_ids = ["mimo-pro"]  # T0.2: /v1/models list; POST with another model -> 404
+    honor_max_tokens = True # T0.3: trim words/toks to max_tokens; logprobs in the
+                            # response only when the request asked for them
+    reasoning_mode = False  # T0.5: think text goes to message.reasoning (content "")
+    empty_answers = False   # T0.5b: every answer EMPTY -> the compare must say
+                            # "nothing to compare", never "identical"
+    no_read_phases = ""     # T0.6: comma-separated phases with NO post-restart
+                            # "L2 prefetch load completed" line
+    fail_phase = ""         # T0/T1: fail the FIRST request of this phase with
+    fail_code = 500         #   fail_code + fail_marker in the body
+    fail_marker = ""
+    fail_done2 = False
     read_events = True      # post-restart L2 read events in the server log
     fail_store_once = False  # append ONE store-failure line AFTER the restart
     fail_done = False
@@ -67,9 +84,17 @@ class _Stub(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b))); self.end_headers()
         self.wfile.write(b)
+    def _err(self, code, msg, typ="BadRequestError", param="", body_extra=None):
+        # r34 T0: vLLM-shaped error body {"error": {...}}
+        b = json.dumps({"error": {"message": msg, "type": typ,
+                                  "param": param, "code": code,
+                                  **(body_extra or {})}}).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers()
+        self.wfile.write(b)
     def do_GET(self):
         if self.path == "/v1/models":
-            self._send({"data": [{"id": "mimo-pro"}]})
+            self._send({"data": [{"id": i} for i in self.served_ids]})
         elif self.path == "/metrics":
             run, wait = (self.stuck or "0 0").split()
             self._send(f"vllm:num_requests_running{{}} {run}\nvllm:num_requests_waiting{{}} {wait}\n")
@@ -83,8 +108,47 @@ class _Stub(BaseHTTPRequestHandler):
             phase = (body.get("metadata") or {}).get("phase", "")
         except Exception:
             prompt, phase = "", ""
+        # r34 T0.8: request journal -- tests check REQUEST BODIES here, never
+        # store lines. The key never appears: prompt is truncated to 32 chars.
+        model = body.get("model") if isinstance(body, dict) else None
+        _mt = body.get("max_tokens") if isinstance(body, dict) else None
+        _lp = body.get("logprobs") if isinstance(body, dict) else None
+        _tlp = body.get("top_logprobs") if isinstance(body, dict) else None
+        try:
+            with open(_Stub.root / "requests.jsonl", "a") as jf:
+                jf.write(json.dumps({
+                    "phase": phase, "model": model, "max_tokens": _mt,
+                    "logprobs": _lp, "top_logprobs": _tlp,
+                    "stream": body.get("stream") if isinstance(body, dict) else None,
+                    "prompt": prompt[:32],
+                    "post_restart": (_Stub.root / "post_restart").exists(),
+                }) + "\n")
+        except Exception:
+            pass
+        # r34 T0.1: the pinned vLLM rejects top_logprobs>0 without logprobs=true
+        if self.strict_vllm:
+            _tl = body.get("top_logprobs") if isinstance(body, dict) else None
+            _l = body.get("logprobs") if isinstance(body, dict) else None
+            if (_tl is not None and not (_l is True)) or (_l is True and _tl not in (1, None)):
+                self._err(400, "when using `top_logprobs`, `logprobs` must be set to true.",
+                          typ="BadRequestError", param="top_logprobs")
+                return
+        # r34 T0.2: a model outside served_ids -> 404 (like a renamed deployment)
+        if isinstance(body, dict) and body.get("model") not in self.served_ids:
+            self._err(404, "The model `%s` does not exist." % body.get("model"),
+                      typ="NotFoundError", param="model")
+            return
+        # r34 T0/T1: one-shot scripted request failure (HTTP 500 with a marker)
+        if self.fail_phase and phase == self.fail_phase and not _Stub.fail_done2:
+            _Stub.fail_done2 = True
+            self._err(self.fail_code, "scripted failure %s" % (self.fail_marker or ""),
+                      typ="ServerError", param="")
+            return
         delay = self.delay_first_byte
         toks = []
+        _pt = (-(-len(prompt) // int(self.len_token_divisor)) if self.len_token_divisor
+               else (self.prompt_tokens or len(prompt.split())))
+        _keys = _pt // max(1, int(self.chunk))
         with _Stub._lock:
             first = not _Stub._first_seen
             _Stub._first_seen = True
@@ -92,9 +156,20 @@ class _Stub(BaseHTTPRequestHandler):
             key = prompt[:32]
             _Stub.seen[key] = _Stub.seen.get(key, 0) + 1
             words = (_Stub.base_answer or " ".join(f"word{i}" for i in range(24))).split()
+            toks = [f"t{i}" for i in range(64)] if self.llprobs else []
             if self.turn_changed and phase == "cafter":
                 words = ["DIFFERENT", "answer", "now"]*3   # the post-series answer changed
-            toks = [f"t{i}" for i in range(64)] if self.llprobs else []
+                toks = ["KWON"] + toks[1:] if toks else []  # r34 T0.7: the FIRST
+                # token changes too -- a token-level compare must see the drift
+            # r34 T0.3: max_tokens trims the completion, and logprobs appear ONLY
+            # when the request asked for them (logprobs=true)
+            if self.honor_max_tokens and isinstance(body, dict):
+                _mt_req = body.get("max_tokens")
+                if isinstance(_mt_req, int):
+                    words = words[:max(0, _mt_req)]
+                    toks = toks[:max(0, _mt_req)]
+                if body.get("logprobs") is not True:
+                    toks = []
             if self.drift is not None and _Stub.seen[key] == 3:
                 i = self.drift
                 if self.llprobs and i < len(toks):
@@ -107,9 +182,10 @@ class _Stub(BaseHTTPRequestHandler):
                 _skip = phase and phase in (self.no_store_phases or "")
                 if _skip:
                     pass                    # r33 R3: this phase stores NOTHING
-                elif not self.stores_limit or _Stub.n <= self.stores_limit:
-                    fh.write(f"[stub] L2 store completed: adapter 0, 1 succeeded, 0 failed #{_Stub.n}\n")
-                if (_Stub.root / "post_restart").exists() and self.read_events:
+                elif (not self.stores_limit or _Stub.n <= self.stores_limit) and _keys > 0:
+                    fh.write(f"[stub] L2 store completed: adapter 0, {_keys} succeeded, 0 failed #{_Stub.n}\n")
+                if (_Stub.root / "post_restart").exists() and self.read_events \
+                        and not (phase and phase in (self.no_read_phases or "")):
                     fh.write(f"[stub] L2 prefetch load completed: request {_Stub.n}, 1 loaded, 0 failed\n")
                 if (_Stub.root / "post_restart").exists() and self.fail_store_once and not _Stub.fail_done:
                     _Stub.fail_done = True
@@ -132,12 +208,25 @@ class _Stub(BaseHTTPRequestHandler):
             time.sleep(delay)
         if first and self.pause_on_first > 0:
             time.sleep(self.pause_on_first)
+        # r34 T0.5/T0.5b: --reasoning-parser mimo puts the thinking into
+        # `message.reasoning` and leaves `content` EMPTY; empty_answers makes
+        # BOTH empty (the compare must say "nothing to compare", not "identical")
+        if self.empty_answers:
+            words, toks = [], []
+        _text = " ".join(words)
+        if self.reasoning_mode:
+            _rsn = _text; _text = ""
+        else:
+            _rsn = ""
+        msg = {"content": _text}
+        if _rsn:
+            msg["reasoning"] = _rsn
         if phase == "stream":
             # r32.1 R3: a real streaming body, sent in CHUNKS with a pause
             # between parts -- used by the direct abort_stream tests to prove
             # the client close is deadline-driven and mid-headers/mid-body.
             body_resp = json.dumps({
-                "choices": [{"message": {"content": " ".join(words)},
+                "choices": [{"message": msg,
                              "logprobs": {"content": [{"token": t} for t in toks]}
                              if (self.llprobs and toks) else None}],
                 "usage": {"prompt_tokens": (-(-len(prompt) // int(self.len_token_divisor)) if self.len_token_divisor else (self.prompt_tokens or len(prompt.split()))),
@@ -155,7 +244,7 @@ class _Stub(BaseHTTPRequestHandler):
             self.wfile.write(part2); self.wfile.flush()
             return
         self._send({
-            "choices": [{"message": {"content": " ".join(words)},
+            "choices": [{"message": msg,
                          "logprobs": {"content": [{"token": t} for t in toks]}
                          if (self.llprobs and toks) else None}],
             "usage": {"prompt_tokens": (-(-len(prompt) // int(self.len_token_divisor)) if self.len_token_divisor else (self.prompt_tokens or len(prompt.split()))),
@@ -202,12 +291,19 @@ def _start_api(tmp_path: Path):
     _Stub._first_seen = False
     _Stub.llprobs = True; _Stub.prompt_tokens = 0
     _Stub.stuck = "0 0"; _Stub.read_events = True
+    _Stub.chunk = 32
     _Stub.fail_store_once = False; _Stub.fail_done = False
     _Stub.fail_store_at = 0; _Stub.post_n = 0
     _Stub.fail_store_phase = ""
     _Stub.fail_dead_after = 0
     _Stub.turn_changed = False
     _Stub.base_answer = " ".join(f"word{i}" for i in range(24))
+    _Stub.chunk = 32
+    _Stub.strict_vllm = True; _Stub.served_ids = ["mimo-pro"]
+    _Stub.honor_max_tokens = True; _Stub.reasoning_mode = False
+    _Stub.empty_answers = False; _Stub.no_read_phases = ""
+    _Stub.fail_phase = ""; _Stub.fail_code = 500; _Stub.fail_marker = ""
+    _Stub.fail_done2 = False
     _Stub.root = tmp_path / "stubroot"
     _Stub.root.mkdir(parents=True, exist_ok=True)
     srv = None; port = 0
@@ -272,6 +368,7 @@ def _run_pr(tmp_path: Path, port: int, *, rounds=1, abort_ms=100, settle="0",
                KVP_STOP_WAIT_INTERVAL="1")
     if extra_env:
         env.update(extra_env)
+    _Stub.chunk = int(env.get("LMCACHE_CHUNK_SIZE", "32") or 32)   # r34 R8: stub follows the run
     try:
         p = subprocess.run(["bash", str(PRC)], capture_output=True,
                            text=True, timeout=600, env=env, cwd=str(tmp_path))

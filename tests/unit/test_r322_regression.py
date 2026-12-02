@@ -153,7 +153,11 @@ def test_r3_connect_delayed_closes_at_the_deadline(tmp_path):
                 pass
         srv_listen.close()
     assert d.get("late") == "0", f"close must be on-time (not late): {d}"
-    assert d.get("before_first_byte") == "1", d
+    # r34 R10: the request was NEVER fully sent -- zero body bytes arrived, but
+    # this is NOT an early abort (it never reached the server). sent=0 is the proof.
+    assert d.get("sent") == "0", f"connect never completed -> the request was not sent: {d}"
+    assert d.get("before_first_byte") == "0", (
+        "an abort whose request was never sent must NOT count as early: " + str(d))
     ms = float(d["ms"])
     assert 250 <= ms <= 700, f"close must land near 300 ms, got {ms:.0f} ms"
     assert elapsed < 2500, f"TOTAL wall time (incl. bash startup) {elapsed:.0f} ms -- must never wait on a stalling connect"

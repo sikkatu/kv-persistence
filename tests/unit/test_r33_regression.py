@@ -276,7 +276,9 @@ def test_r3_warmup_gate_excludes_t1(tmp_path):
     out = p.stdout + p.stderr
     assert "warmup is INCOMPLETE" not in out, (
         "T1 must not be required to produce a store event:\n" + out[-1500:])
-    assert "L2 store success events after warm-up:" in out
+    assert re.search(r"L2 (?:store success events|chunks stored) after warm-up:", out), (
+        "the warm-up progress line must be printed (either spelling -- r34 R8 "
+        "renamed it to 'chunks stored'):\\n" + out[-800:])
 
 
 # ===========================================================================

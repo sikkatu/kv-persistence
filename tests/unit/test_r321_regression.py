@@ -269,22 +269,31 @@ def test_r2_prefix1_sent_exactly_once(tmp_path):
     finally:
         srv.shutdown()
     before = (stub / "lmcache-server.log").read_text()
-    # one store event per POST; the warm-up has exactly 1+1+6=8 store events
-    # before the restart (probe + prefix1 + 3x T0 + 3x T1); after the aborts
-    # of round 1 and the C/D traffic the total grows -- so assert the SUBSET:
-    # the total store count minus post-rest traffic cannot exceed expectations
     out = p.stdout + p.stderr
-    m = re.search(r"L2 store success events after warm-up: (\d+)", out)
-    assert m, out[-800:]
-    n = int(m.group(1))
-    # rounds=1: warm-up is 8 unique requests (probe + 1 prefix + 3 T0 + 3 T1)
-    # -> exactly 8 stores by the restart; the total run is 16 requests
-    # (8 warm-up + 4 aborts + 1 C-after + 3 T2) -> exactly 16 store events.
-    # The old double-send of prefix 1 made it 17 -- a precise count kills it.
-    stores = len([l for l in before.splitlines() if "L2 store completed" in l])
-    assert n == 8, f"warm-up must reach exactly 8 store events, got {n}"
-    assert stores == 16, (
-        f"each request exactly once: expected 16 total store events, got {stores}")
+    # r34 T2: the store-line counting is replaced by the AUTHORITATIVE request
+    # journal -- the r34 warm-up gate no longer prints "L2 store success events".
+    # Exactly ONE pre-restart POST must carry the FINAL prefix-1 prompt; the
+    # (reproducible) undersized first attempt is a DIFFERENT prompt.
+    rj = [json.loads(x) for x in (stub / "requests.jsonl").read_text().splitlines()]
+    pre = [r for r in rj if not r["post_restart"]]
+    final_prompt = ""
+    for pr in range(20):
+        import glob as _g
+        cand = sorted(_g.glob(str(tmp_path / "live" / "pr-checks-*" / "c-prefix-1.txt")))
+        if cand:
+            final_prompt = Path(cand[-1]).read_text()
+            break
+        time.sleep(0.1)
+    assert final_prompt, "the final c-prefix-1 prompt must exist on disk"
+    same = [r for r in pre if r["prompt"] == final_prompt[:32]]
+    assert len(same) == 1, (
+        f"the FINAL prefix-1 prompt must be sent EXACTLY ONCE before the "
+        f"restart, got {len(same)} (journal pre-restart entries: "
+        f"{[r['phase'] for r in pre]})")
+    # the undersized first attempt of prefix 1 (if any -- knob-dependent) is a
+    # DIFFERENT prompt ("1-1" vs "1-2" in the idx), so per-prompt counting above
+    # is exact either way: an undersized attempt can never hide behind the
+    # final prompt or inflate its count.
 
 
 # ===========================================================================

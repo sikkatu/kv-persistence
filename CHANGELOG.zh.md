@@ -12,6 +12,64 @@ kv-persistence 的所有重要变更，最新的在前。此处仅保留最近 3
 针对上游 PR #4136 与 #5972 的下游补丁，见 `docs/lmcache-build.zh.md`）；
 原先固定的 **LMCache 0.5.6** 已被此自定义构建取代。
 `requirements-lmcache.txt` 现在指向派生镜像。
+### 第 34 轮（请求错误可见、vLLM 请求契约、C 前后对等、按 T2 的磁盘证据、reasoning 比较、模型名、提示词尺寸、预热门、滑动窗口、未发送 abort、C 内部失败不中断、诚实报告）
+**评审（2026 年 12 月 2 日，kv 24ff1de / recipes 273506d）：** 检查在第一个请求即失败：
+`chat()` 总是发送 `top_logprobs:1`（即使与 `logprobs:false` 一起），固定版本 vLLM
+（`nightly-8e2beaa3`）对该组合返回 HTTP 400。失败不可见（`2>/dev/null` 吞掉
+traceback），提示语 "is the engine healthy?" 误导方向。在现实的桩程序上 R1–R12
+全部在修复前复现。
+* **R1（阻塞项 — 请求契约）**：`logprobs`/`top_logprobs` 只能成对出现，且仅在
+  `lp=true` 时发送。模型名来自 `/v1/models`（R6）：给定的 `SERVED_MODEL_NAME`
+  必须在 id 列表中，否则必须恰好一个 id — 不再硬编码 `mimo-pro` 默认值
+  （改名部署的 404 不再被吞掉）。
+* **R2（阻塞项 — 错误可见）**：`chat()` 错误既写入 `<out>.err`，也以
+  `chat[<phase>]: HTTP <code> <reason>: <正文前 600 字符>` 打印到 stderr
+  （绝不打印请求头 — 密钥在那里）。每个 `chat` 后的 `|| INCONC`/`|| PA`
+  都附加 `$(chat_err ...)`。
+* **R3（C 前后对等）**：后测请求与预热 "前" 使用相同的 `max_tokens 64` +
+  `logprobs`，并用 D 的 token 窗口比较（`d_compare`，前 32 token 内分歧为
+  FAIL）。旧的 64-vs-16 字符串比较必产生误报 FAIL；启用
+  `--reasoning-parser mimo` 时两侧 `content` 都可能为空 — 必产生误报 PASS。
+  保留 `the plain answer CHANGED` 短语以兼容旧测试。
+* **R4（按 T2 的磁盘证据）**：`D_MARK` 在 D 循环前取得，每个 T2 前取 `_m`
+  标记；每个 T2 必须显示自己的 `L2 prefetch load completed` 事件（轮询
+  `PR_CHECKS_READ_WAIT` 秒）。提示词 i 零读取 -> D INCONCLUSIVE 并给出数字。
+  旧的 `D_MARK=$M0` 把 C 的读取算成 D 的（误报 PASS）。
+* **R5（reasoning 比较）**：比较文本 = `reasoning + content`（r34 引擎运行
+  `--reasoning-parser mimo`；64 token 内 `content` 常为空）。两侧答案都为空
+  -> `nothing to compare (empty answers, no logprobs) | INCONCLUSIVE`，绝不
+  输出 "identical"。
+* **R6（模型名）**：来自 `/v1/models`（见 R1）；名字错误时列出可用 id 并以
+  码 1 退出。
+* **R7（提示词尺寸）**：以字符为单位按浮点字符/token 速率定尺寸（`CPT_M`
+  为千分之一单位，不做整数截断）；统一的 `size_prompt` 对 C 和 D 较验真实
+  `usage.prompt_tokens`，不足时按实测速率仅重建一次。旧公式在 1024 目标下
+  首次尝试只产出约 825 token。C 前缀 token 数（`C_PTS`）进入门限与报告。
+* **R8（预热门 = 已存 chunk 数）**：门限汇总预热标记后 `L2 store completed`
+  行的 `N succeeded` 计数，要求不低于最终 C/D 提示词的
+  `sum floor((pt_i-1)/LMC_CHUNK)`（probe 与不足额尝试不计入 — 亚 chunk 的
+  probe 根本不写入）。旧的按事件计数全靠 R7 多余的尝试才通过。
+* **R9（D token 目标）**：`max(2 x sliding_window, 4 x chunk)`，模型
+  `config.json` 经共享 `_kvp_resolve_model_dir` 解析（旧 `find live/ configs/`
+  从不找到 HF 配置 — `sliding_window` 失效）。支持 `sliding_window_size`
+  与 `text_config` 字段。
+* **R10（未发送的 abort 不算 early）**：`sent=0` 直到整个请求进入 socket；
+  `early=1` 仅当 `got<=0 且 sent`。新增 `PR_CHECKS_ABORT_MIN_MS`（默认 20），
+  ABRT 行加入 `sent=`，报告加入 `aborts never sent`。
+* **R11（场景内部失败不中断）**：`c-after` 失败 -> C FAIL 并附 `chat_err`
+  原因；T2 失败 -> D FAIL + `continue`。旧代码两者都走 `PA`（码 1、无报告、
+  无场景 D）。
+* **R12（报告）**：新增 `served model:`、`calibration:`、`L2 chunks stored in
+  the warm-up:`、`undersized rebuilds`、`aborts never sent`、`before/after
+  (prefix 1)`；缺少 `d-1-t2.json` 时 `D_CACHED` 不再崩溃。
+* 测试：T0 桩程序改为 vLLM 形态（严格 `top_logprobs` 契约、served-ids + 404、
+  `honor_max_tokens`、按 chunk 的 store 键数、`reasoning`/空答案、
+  `no_read_phases`、按阶段注入失败、请求日志 `requests.jsonl`）；新增
+  `tests/unit/test_r34_regression.py`（16 个测试，含 T1 表中的复现负例）；
+  按 T2 表更新四个旧测试且不削弱它们（store 计数 -> 请求日志、未发送
+  connect 期望、预热行两种拼写）。变异体 M1–M11 + M3b/M5b 全部 RED
+  （M3b 在纯 token 比较下存活 — 已通过 reasoning 词级 fallback 变体压死）。
+* 尚未进行硬件运行 — 在运行之前刻意不写"已在硬件上验证"。
 ### 第 33 轮（D 提示词校准、「首字节」=正文首字节、预热门、chunk-size grep、空报告 trap、本地挂起连接）
 **评审（2026 年 11 月 27 日，kv 4ef6a8d / recipes 273506d）：** r32 遗留
 两个阻塞项（D 提示词不足额；early = 到响应头而非到正文首字节）加 R3–R6
