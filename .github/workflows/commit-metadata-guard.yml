@@ -1,0 +1,85 @@
+name: Commit Metadata Guard
+
+on:
+  pull_request:
+    branches:
+      - "**"
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  commit-metadata-guard:
+    name: Commit Metadata Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check commit authorship and messages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ALLOWED_GITHUB_LOGIN: sikkatu
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          gh api --paginate --slurp \
+            "repos/${REPOSITORY}/pulls/${PR_NUMBER}/commits" \
+            > commits.json
+
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          allowed = os.environ["ALLOWED_GITHUB_LOGIN"].casefold()
+          with open("commits.json", encoding="utf-8") as f:
+              pages = json.load(f)
+          commits = [item for page in pages for item in page]
+
+          if not commits:
+              print("FAIL: pull request contains no commits.")
+              sys.exit(1)
+
+          failures = []
+          for item in commits:
+              sha = item.get("sha", "unknown")
+              author = (item.get("author") or {}).get("login")
+              committer = (item.get("committer") or {}).get("login")
+              message = (item.get("commit") or {}).get("message", "")
+
+              if not author or author.casefold() != allowed:
+                  failures.append(
+                      f"{sha[:12]}: GitHub author is "
+                      f"{author or 'unrecognized'}, expected {allowed}"
+                  )
+
+              if not committer or committer.casefold() != allowed:
+                  failures.append(
+                      f"{sha[:12]}: GitHub committer is "
+                      f"{committer or 'unrecognized'}, expected {allowed}"
+                  )
+
+              if re.search(r"(?im)^Co-authored-by\s*:", message):
+                  failures.append(f"{sha[:12]}: Co-authored-by trailer is forbidden")
+
+              if re.search(
+                  r"(?i)(claude\.ai/share/|claude\s+session|co-authored-by\s*:.*claude)",
+                  message,
+              ):
+                  failures.append(f"{sha[:12]}: Claude attribution/reference is forbidden")
+
+          if failures:
+              print("FAIL: commit metadata policy violations:")
+              for failure in failures:
+                  print(f" - {failure}")
+              sys.exit(1)
+
+          print(
+              f"PASS: all {len(commits)} commit(s) are attributed to "
+              f"{allowed}; no co-author trailers or Claude session references found."
+          )
+          PY
