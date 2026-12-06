@@ -1053,6 +1053,14 @@ _kvp_load_env(){ # _kvp_load_env <repo root>
   _kvp_seed "$root/configs/generic/cache.env"                 "$pre"
   _kvp_seed "$root/configs/generic/lmcache-server.env"        "$pre"
   _kvp_seed "$root/configs/$model_cfg/identity.env"           "$pre"
+  # r34.1: remember the SHIPPED (base-layer) values of the aliased LMCACHE_*
+  # knobs -- the propagation below must tell a deliberate .local edit from a
+  # shipped default before it lets a KVP_* alias overwrite it.
+  local _kvp_base_lm="" _kvp_lm
+  for _kvp_lm in LMCACHE_HOST LMCACHE_PORT LMCACHE_HTTP_PORT LMCACHE_L1_SIZE_GB \
+                 LMCACHE_CHUNK_SIZE LMCACHE_EVICTION_TRIGGER_WATERMARK LMCACHE_EVICTION_RATIO; do
+    _kvp_base_lm="$_kvp_base_lm$_kvp_lm=${!_kvp_lm-}"$'\n'
+  done
   _kvp_seed "$root/configs/generic/cache.env.local"           "$pre"
   _kvp_seed "$root/configs/generic/lmcache-server.env.local"  "$pre"
   _kvp_seed "$root/configs/$model_cfg/identity.env.local"     "$pre"
@@ -1077,6 +1085,17 @@ _kvp_load_env(){ # _kvp_load_env <repo root>
     # (lmcache-server.env always ships LMCACHE_PORT=5555, so an "only if empty"
     # rule would silently ignore a KVP_LMCACHE_PORT edit)
     if [ -n "${!_kv_name:-}" ]; then
+      # r34.1: a KVP_* alias that overwrites a DIFFERENT LMCACHE_* value set by
+      # a .local file is a conflict the operator must see. Hardware 2026-12-06:
+      # a pre-round-28 cache.env.local still carried KVP_EVICT_TRIGGER_WATERMARK=0.9
+      # and silently beat LMCACHE_EVICTION_TRIGGER_WATERMARK=0.75 from
+      # lmcache-server.env.local. Overriding a SHIPPED default stays silent
+      # (that is what the alias is for). Precedence is unchanged.
+      local _kvp_cur="${!_lm_name-}" _kvp_shipped
+      _kvp_shipped="$(printf '%s' "$_kvp_base_lm" | sed -n "s/^$_lm_name=//p")"
+      if [ -n "$_kvp_cur" ] && [ "$_kvp_cur" != "${!_kv_name}" ] && [ "$_kvp_cur" != "$_kvp_shipped" ]; then
+        echo "CONFIG WARNING: $_kv_name=${!_kv_name} OVERRIDES $_lm_name=$_kvp_cur set in a .local file (effective: ${!_kv_name}). Keep only one of them -- e.g. delete $_kv_name from configs/generic/cache.env.local (copies made before round 28 still carry it)." >&2
+      fi
       export "$_lm_name=${!_kv_name}"
     fi
   done

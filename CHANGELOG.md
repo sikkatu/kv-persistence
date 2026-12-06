@@ -13,6 +13,118 @@ Runtime: pinned vLLM image (`@sha256:167ccd86…`) + **custom LMCache build**
 downstream patches for upstream PRs #4136 and #5972, see
 `docs/lmcache-build.md`); the old raw **LMCache 0.5.6** pin is replaced by this
 custom build. `requirements-lmcache.txt` now points at the derived image.
+### Round 34.2 (D/C answers judged by logprob distance against a measured noise floor; salted cold controls; non-repetitive prompts)
+**Hardware run 3 (Dec 6, 2026, kv ff1875f + the 34.1 workarounds):** C PASS
+(120/120 early aborts, 28 disk reads, the post-series answer identical to the
+warm-up one). D FAIL on all three prompts -- a false verdict: T0 (cold) and
+T1 (prefix cache, NO disk) already forked from each other at token 7/23/10,
+the disk-backed T2 was identical to T1 for all 64 tokens on prompt 3, and every
+answer was coherent. A greedy answer is a chain of argmax picks; bf16 noise
+from a different prefill path (or an expert-routing flip) changes the pick at
+the first near-tie and nothing after it matches. The position of a fork says
+nothing -- its SIZE does. The old window ("first different token inside 32")
+called engine noise corruption, and called a corrupted answer that kept the
+same argmax "identical".
+* **`scripts/kvp_judge.py` (new)**: P(X,Y) = max(drift, flip) in nats. drift =
+  the largest change of a logprob over the tokens in BOTH top-5 lists at every
+  position before the first fork (tokens below -6 nats in both runs are
+  skipped: bf16 tail noise; a token in only one list is bounded by the other
+  run's 5th logprob, so a token that jumped from the tail to the head counts;
+  a text that two token ids share in one list is not matched); flip = how far
+  the logit gap between the two chosen tokens moved at the fork (a token
+  missing from a top-5 list makes it a lower bound, printed `P>=`). Noise
+  floor N = the largest P between reference runs over all prompts; Q = the
+  smallest P between the answer under test and a reference. PASS if Q <=
+  max(1.0, 2N), FAIL if Q > max(4.0, 4N), WARN between (rc 0, printed for
+  review), INCONCLUSIVE if N > 4.0 (the engine disagrees with itself too
+  much), if logprobs are missing and the answers differ, if every answer is
+  empty, or if the answer under test is missing. An answer that only STOPS at
+  a different length is never a PASS (WARN). Without logprobs all answers of
+  an item are compared in ONE unit (tokens only when all have them, else words
+  of reasoning + text).
+* **References**: D judges T2 (disk) against T0 (cold) and T1 (prefix cache)
+  from before the restart plus a new **T3**: the same prompt after the restart
+  with a run-unique `cache_salt` -- vLLM and LMCache both mix it into their
+  keys, so T3 is a guaranteed cold compute on the restarted engine, the
+  cleanest control (T2 and T3 differ only in where the prefix KV came from). C
+  judges the post-series answer against the warm-up answer and a salted cold
+  control. A salted control that still reports `cached_tokens` > 0 is excluded
+  (with a note). T2 that reports `cached_tokens=0` makes D INCONCLUSIVE (the
+  engine restored nothing).
+* **Requests**: every logprob request asks `top_logprobs=5` (was 1); the
+  answer files keep the chosen logprob, the top-5 list and `finish_reason`; a
+  response with a missing logprob is treated as "no logprobs".
+* **Prompts**: the body is no longer one phrase repeated hundreds of times
+  (with identical chunks a swapped/stale/misplaced chunk restored from disk
+  changes almost nothing). Every line differs, an access code sits in the FIRST
+  chunk and the question asks for it, so the answer depends on KV deep inside
+  the restored region. The generator never exceeds its character target (a
+  sub-chunk probe stays sub-chunk).
+* **Warm-up gate**: the stored-chunk sum starts before the calibration probe,
+  so the probe's chunks are now in the expected minimum too -- before, they
+  padded the sum and a warm-up missing up to that many chunks still passed.
+* **Report**: a "comparison" line explains P/N/Q and the limits; C and D get
+  a table (reference pairs = the noise, the tested answer vs each reference,
+  Q, verdict) plus the `JUDGE verdict=... noise=... pass_limit=...
+  fail_limit=...` line; `k=N` is the first fork, `no fork` = the same tokens
+  throughout. `PR_CHECKS_JUDGE_PASS_ABS` / `PR_CHECKS_JUDGE_FAIL_ABS` override
+  the 1.0 / 4.0 nat limits and mark the run TEST MODE.
+* Tests: `tests/unit/test_r342_judge.py` (28 tests); stub knobs `tie_at`,
+  `fork_phases`, `flatten_phase`, `soften_phase`, `lp_jitter`,
+  `salt_hits_cache`, `t2_cached_zero` and vLLM-shaped top-5 logprobs. Seven
+  older tests that asserted the positional window were rewritten to the new
+  semantics (a near-tie fork at 50 is PASS, a confident substitution at 50 is
+  FAIL, no logprobs + a changed answer is INCONCLUSIVE, never PASS). Mutants
+  J1-J11, S1-S11 all RED.
+* **Calibration note**: the 1.0 / 4.0 limits and the -6 nat cutoff are
+  starting values. The next hardware report prints N and every pair; if the
+  engine's own noise sits near the limits, adjust them from those numbers.
+
+### Round 34.1 (first hardware run of r34: restart under set -u, L2 failure evidence, L1-allocation verdicts, KVP_* alias conflicts, locale drift)
+**Hardware run (Dec 6, 2026, kv ff1875f):** r34 worked through the warm-up
+(model id from `/v1/models`, `sliding_window 128` found, 2.29 chars/token,
+1512 chunks stored) and then exposed five defects -- none of them in the PRs.
+* **Restart under `set -u`**: `restart-lib.sh` used `${KVP_LIVE_DIR:-${KVP_ROOT}/live}`
+  and `KVP_ROOT` is defined nowhere -- `test-pr-checks.sh` died with
+  `KVP_ROOT: unbound variable` after the cache restart and BEFORE the engine
+  start (stack left with the engine down). The live dir is now
+  `${KVP_LIVE_DIR:-<scripts>/../live}`; `test-pr-checks.sh` exports
+  `KVP_LIVE_DIR` before the restart; the skip note no longer expands a bare
+  `$KVP_SKIP_IPC_TEST`. The harness always set `KVP_LIVE_DIR`, so no test had
+  reached that line (latent since r32).
+* **L2 failure evidence**: the warm-up gate threw the scanner block into
+  `/dev/null` and named no cause. The block is kept in
+  `$OUTDIR/l2-failures-<mark>.txt`, plus a summary
+  (`.summary.txt`: failed task count, L1 allocation count, the first cause
+  lines) quoted in the message. The cause is logged one line BEFORE the line
+  the scanner starts at, so the summary greps it explicitly.
+* **L1 allocation is infrastructure**: on hardware the store failures were
+  `Failed to batched allocate ... no enough memory` -> `Serde wrapper: temp
+  alloc failed` -> `Store task N ... failed` (zstd serde temp buffers come from
+  a fragmented L1 at 0.86 usage, below the 0.9 eviction watermark). Such
+  failures make the warm-up INCONCLUSIVE with a fix hint, and C/D INCONCLUSIVE
+  (never PASS, never FAIL) with "not attributed to #4136/#5972"; any other
+  store failure stays FAIL as before.
+* **KVP_* alias conflicts are printed**: a pre-round-28 `cache.env.local` still
+  carried `KVP_EVICT_TRIGGER_WATERMARK=0.9` and silently beat
+  `LMCACHE_EVICTION_TRIGGER_WATERMARK=0.75` from `lmcache-server.env.local`.
+  `_kvp_load_env` now prints `CONFIG WARNING: <KVP>=<v> OVERRIDES <LMCACHE>=<v>
+  set in a .local file (effective: ...)`; overriding a SHIPPED default stays
+  silent; precedence is unchanged.
+* **Locale drift**: `configs/generic/cache.env.ru`/`.zh` had 7 (zh: 8) `KVP_*`
+  aliases ACTIVE that the English reference keeps commented (eviction, host,
+  ports, L1 size, chunk size, zh also `KVP_CACHE_BYPASS`); a copied `.ru`
+  `.local` silently overrode `LMCACHE_*` edits. Synced; the new parity test
+  compares the active/commented state, not only names and values.
+* Tests: `tests/unit/test_r341_regression.py` (12 tests); stub knob
+  `inject_log` (verbatim LMCache lines per phase, `@post_restart`). Mutants
+  M1-M10 all RED (M1 reproduces the hardware `KVP_ROOT: unbound variable`).
+* **Operator note**: check `configs/generic/cache.env.local` for active
+  `KVP_EVICT_*`, `KVP_LMCACHE_*`, `KVP_L1_SIZE_GB`, `KVP_CHUNK_SIZE` lines --
+  they override the matching `LMCACHE_*` settings. The L1 allocation failure
+  itself is NOT fixed here (lower the watermark as a mitigation; a retry-after-
+  eviction LMCache patch is a separate round).
+
 ### Round 34 (visible request errors, vLLM request contract, C before/after parity, per-T2 disk evidence, reasoning compare, model id, prompt sizing, chunk gate, sliding window, unsent aborts, C failure resilience, honest report)
 **Review (Dec 2, 2026, kv 24ff1de / recipes 273506d):** the run died on the very
 first request -- `chat()` always sent `top_logprobs:1`, even together with

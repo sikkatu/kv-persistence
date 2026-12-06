@@ -107,7 +107,7 @@ kvp_restart_wait_pid(){ # <cache-root> -> 0 ok, 5 inconclusive
 kvp_restart_ipc(){ # <scripts-dir> <container> -> 0 ok, 1 fail, 5 skipped/inconc
   local sd="$1" c="$2" cuser ipc_mode
   if [ "${KVP_SKIP_IPC_TEST:-0}" = "1" ] || [ ! -x "$sd/ipc-test.sh" ]; then
-    _kvp_rnote "IPC pre-flight skipped (KVP_SKIP_IPC_TEST=$KVP_SKIP_IPC_TEST or ipc-test.sh missing)"
+    _kvp_rnote "IPC pre-flight skipped (KVP_SKIP_IPC_TEST=${KVP_SKIP_IPC_TEST:-0} or ipc-test.sh missing)"
     _kvp_rlog IPC_SKIPPED
     return 0
   fi
@@ -127,8 +127,15 @@ kvp_restart_ipc(){ # <scripts-dir> <container> -> 0 ok, 1 fail, 5 skipped/inconc
         return 5 ;;
     esac
   fi
-  if [ -z "${IMAGE:-}" ] && [ -f "${KVP_LIVE_DIR:-${KVP_ROOT}/live}/image" ]; then
-    IMAGE="$(tr -d '[:space:]' < "${KVP_LIVE_DIR:-${KVP_ROOT}/live}/image")"
+  # r34.1: KVP_ROOT is defined NOWHERE in the project -- under `set -u` the old
+  # ${KVP_LIVE_DIR:-${KVP_ROOT}/live} killed test-pr-checks.sh right here
+  # ("KVP_ROOT: unbound variable"), after the cache restart and BEFORE the
+  # engine start (hardware run 2026-12-06). The live dir is the scripts dir's
+  # sibling unless KVP_LIVE_DIR says otherwise.
+  local live
+  live="${KVP_LIVE_DIR:-$(cd "$sd/.." 2>/dev/null && pwd)/live}"
+  if [ -z "${IMAGE:-}" ] && [ -f "$live/image" ]; then
+    IMAGE="$(tr -d '[:space:]' < "$live/image")"
     _kvp_rnote "IMAGE resolved from live/image: $IMAGE"
   fi
   ipc_mode="$(kvp_ipc_consumer_mode "${KVP_CACHE_ROOT:-/var/lib/kv-persistence/l2}")"

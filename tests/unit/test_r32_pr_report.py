@@ -4,7 +4,7 @@
 python3 shim logging argv). Covers r32's items: R1 restart order + docker-stop
 failure -> INCONCLUSIVE; R2 disk-retrieve gate; R3 early-abort metric (late vs
 instant first byte); R4 the fixed-string ERROR allow-list; R5 key never in
-argv; R6 token divergence (fail window 32, warn beyond) + short prompt gate;
+argv; R6 answer divergence (r34.2: kvp_judge.py, size not position) + short prompt gate;
 R7 TEST MODE banner + SKIP_RESTART -> D SKIPPED; R8 timestamped report + latest
 copy, wheel/hardware/PR-heads, no key; R10 per-check FAIL lines + exit codes.
 """
@@ -14,6 +14,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -70,6 +71,21 @@ class _Stub(BaseHTTPRequestHandler):
     fail_store_phase = ""  # when set: the failure lands on the FIRST such
                            # request phase (e.g. "d2" = inside the D window)
     post_n = 0
+    # r34.2 logprob model (kvp_judge.py): every answer carries per-position
+    # chosen-token logprobs and a top-5 list, like vLLM with top_logprobs=5.
+    lp_jitter = 0.0         # per-request logprob offset (bf16-like noise)
+    tie_at = None           # int: a NEAR-TIE position (t_k vs a_k, 0.1 nats)
+    fork_phases = ""        # comma list: these phases pick a_k at tie_at and
+                            # continue with different tokens (a benign fork)
+    flatten_phase = ""      # SAME tokens, flattened distribution (-4.3..-4.7)
+                            # = corruption a token compare cannot see -> FAIL
+    soften_phase = ""       # SAME tokens, chosen lp -2.0 (Q ~1.95) -> WARN
+    salt_hits_cache = False # a salted request reports cached_tokens > 0
+    t2_cached_zero = False  # phase d2 reports cached_tokens 0
+    inject_log = {}         # r34.1: {phase: [lines]} -- appended to the cache-
+                            # server log on the FIRST request of that phase
+                            # (real LMCache failure lines, e.g. the L1 alloc chain)
+    _injected = set()
     _first_seen = False   # r32.1: tracks the very first request (pause_on_first)
     fail_dead_after = 0  # >0: create the 'dead' marker after N post-restart
                          # requests (the engine dies BETWEEN aborts and the C checks)
@@ -114,13 +130,14 @@ class _Stub(BaseHTTPRequestHandler):
         _mt = body.get("max_tokens") if isinstance(body, dict) else None
         _lp = body.get("logprobs") if isinstance(body, dict) else None
         _tlp = body.get("top_logprobs") if isinstance(body, dict) else None
+        salt = body.get("cache_salt") if isinstance(body, dict) else None
         try:
             with open(_Stub.root / "requests.jsonl", "a") as jf:
                 jf.write(json.dumps({
                     "phase": phase, "model": model, "max_tokens": _mt,
                     "logprobs": _lp, "top_logprobs": _tlp,
                     "stream": body.get("stream") if isinstance(body, dict) else None,
-                    "prompt": prompt[:32],
+                    "prompt": prompt[:32], "cache_salt": salt,
                     "post_restart": (_Stub.root / "post_restart").exists(),
                 }) + "\n")
         except Exception:
@@ -136,6 +153,12 @@ class _Stub(BaseHTTPRequestHandler):
                 self._err(400, "when using `top_logprobs`, `logprobs` must be set to true.",
                           typ="BadRequestError", param="top_logprobs")
                 return
+        # r34.2: cache_salt validation of the pinned vLLM (validate_cache_salt)
+        if salt is not None and (not isinstance(salt, str) or not salt or len(salt) > 128
+                                 or any(c in salt for c in "@/\\\0")):
+            self._err(400, "Parameter 'cache_salt' must be at most 128 characters and must "
+                      "not contain '@', '/', '\\', or NUL.", typ="BadRequestError", param="cache_salt")
+            return
         # r34 T0.2: a model outside served_ids -> 404 (like a renamed deployment)
         if isinstance(body, dict) and body.get("model") not in self.served_ids:
             self._err(404, "The model `%s` does not exist." % body.get("model"),
@@ -179,6 +202,14 @@ class _Stub(BaseHTTPRequestHandler):
                     toks = toks[:i] + ["KWON"] + toks[i + 1:]
                 else:
                     words = words[:i] + ["KWON"] + words[i + 1:]
+            # r34.2: a benign fork -- this phase picks a_k at the near-tie and
+            # then continues with its own tokens (the hardware pattern)
+            _forked = bool(self.tie_at is not None and toks and phase
+                           and phase in (self.fork_phases or "").split(",")
+                           and self.tie_at < len(toks))
+            if _forked:
+                k = self.tie_at
+                toks = toks[:k] + [f"a{k}"] + [f"f{j}" for j in range(k + 1, len(toks))]
             # server-log evidence: store events everywhere, read events only after
             # the restart (post_restart marker made by the docker start stub)
             with open(_Stub.root / "lmcache-server.log", "a") as fh:
@@ -187,7 +218,7 @@ class _Stub(BaseHTTPRequestHandler):
                     pass                    # r33 R3: this phase stores NOTHING
                 elif (not self.stores_limit or _Stub.n <= self.stores_limit) and _keys > 0:
                     fh.write(f"[stub] L2 store completed: adapter 0, {_keys} succeeded, 0 failed #{_Stub.n}\n")
-                if (_Stub.root / "post_restart").exists() and self.read_events \
+                if (_Stub.root / "post_restart").exists() and self.read_events and not salt \
                         and not (phase and phase in (self.no_read_phases or "")):
                     fh.write(f"[stub] L2 prefetch load completed: request {_Stub.n}, 1 loaded, 0 failed\n")
                 if (_Stub.root / "post_restart").exists() and self.fail_store_once and not _Stub.fail_done:
@@ -203,6 +234,21 @@ class _Stub(BaseHTTPRequestHandler):
                     _Stub.fail_done = True
                     with open(_Stub.root / "lmcache-server.log", "a") as fh:
                         fh.write("[stub] LMCache ERROR Serde task 1 (SERIALIZE) failed after restart\n")
+            # r34.1: verbatim LMCache log lines for a phase (once)
+            #        key "@post_restart" = the FIRST request after the restart
+            #        (the C abort streams carry no phase)
+            _inj = []
+            if phase and phase in self.inject_log:
+                _inj.append(phase)
+            if "@post_restart" in self.inject_log and (_Stub.root / "post_restart").exists():
+                _inj.append("@post_restart")
+            for _k in _inj:
+                if _k in _Stub._injected:
+                    continue
+                _Stub._injected.add(_k)
+                with open(_Stub.root / "lmcache-server.log", "a") as fh:
+                    for _l in self.inject_log[_k]:
+                        fh.write(_l.rstrip("\n") + "\n")
             # the engine "dies" between the aborts and the C checks
             if (_Stub.root / "post_restart").exists() and self.fail_dead_after and \
                     _Stub.n >= self.fail_dead_after:
@@ -248,12 +294,49 @@ class _Stub(BaseHTTPRequestHandler):
             return
         self._send({
             "choices": [{"message": msg,
-                         "logprobs": {"content": [{"token": t} for t in toks]}
-                         if (self.llprobs and toks) else None}],
-            "usage": {"prompt_tokens": (-(-len(prompt) // int(self.len_token_divisor)) if self.len_token_divisor else (self.prompt_tokens or len(prompt.split()))),
+                         "logprobs": {"content": self._lp_entries(toks, phase, salt)}
+                         if (self.llprobs and toks) else None,
+                         "finish_reason": "length"}],
+            "usage": {"prompt_tokens": _pt,
                       "completion_tokens": len(toks) or len(words),
-                      "prompt_tokens_details": {"cached_tokens": 0}},
+                      "prompt_tokens_details": {"cached_tokens": self._cached(phase, salt, _pt)}},
         })
+
+    def _cached(self, phase, salt, pt):
+        """r34.2: what the engine reports in usage.prompt_tokens_details."""
+        if salt:
+            return pt if self.salt_hits_cache else 0
+        if phase == "d2":
+            return 0 if self.t2_cached_zero else (pt // max(1, int(self.chunk))) * int(self.chunk)
+        if phase == "d1":
+            return max(0, pt - 15)
+        return 0
+
+    def _lp_entries(self, toks, phase, salt):
+        """r34.2: vLLM-shaped logprobs content with a top-5 list per position."""
+        import zlib
+        jit = 0.0
+        if self.lp_jitter:
+            jit = self.lp_jitter * ((zlib.crc32(f"{phase}|{salt}".encode()) % 7) - 3) / 3.0
+        forked = bool(self.tie_at is not None and phase
+                      and phase in (self.fork_phases or "").split(","))
+        out = []
+        for j, t in enumerate(toks):
+            if self.flatten_phase and phase == self.flatten_phase:
+                top = [(t, -4.3), (f"a{j}", -4.4), (f"b{j}", -4.5), (f"c{j}", -4.6), (f"d{j}", -4.7)]
+            elif self.soften_phase and phase == self.soften_phase:
+                top = [(t, -2.0), (f"a{j}", -2.1), (f"b{j}", -2.5), (f"c{j}", -3.5), (f"d{j}", -4.5)]
+            elif t == "KWON":
+                top = [("KWON", -0.05), ("x1", -1.5), ("x2", -2.5), ("x3", -3.5), ("x4", -4.5)]
+            elif self.tie_at is not None and j == self.tie_at:
+                hi, lo = (f"a{j}", f"t{j}") if forked else (f"t{j}", f"a{j}")
+                top = [(hi, -0.65), (lo, -0.75), (f"b{j}", -2.5), (f"c{j}", -3.5), (f"d{j}", -4.5)]
+            else:
+                top = [(t, -0.05), (f"a{j}", -1.5), (f"b{j}", -2.5), (f"c{j}", -3.5), (f"d{j}", -4.5)]
+            out.append({"token": top[0][0] if top[0][0] == t else t,
+                        "logprob": round(dict(top).get(t, top[0][1]) + jit, 4),
+                        "top_logprobs": [{"token": a, "logprob": round(b + jit, 4)} for a, b in top]})
+        return out
 
 DOCKER_STUB = """#!/usr/bin/env bash
 P="${STUB_ROOT:-/tmp/pcs}"
@@ -298,6 +381,10 @@ def _start_api(tmp_path: Path):
     _Stub.fail_store_once = False; _Stub.fail_done = False
     _Stub.fail_store_at = 0; _Stub.post_n = 0
     _Stub.fail_store_phase = ""
+    _Stub.inject_log = {}; _Stub._injected = set()
+    _Stub.lp_jitter = 0.0; _Stub.tie_at = None; _Stub.fork_phases = ""
+    _Stub.flatten_phase = ""; _Stub.soften_phase = ""
+    _Stub.salt_hits_cache = False; _Stub.t2_cached_zero = False
     _Stub.fail_dead_after = 0
     _Stub.turn_changed = False
     _Stub.base_answer = " ".join(f"word{i}" for i in range(24))
@@ -563,12 +650,32 @@ def test_r6_short_prompt_gives_inconclusive(tmp_path):
     assert p.returncode == 5, out[-1500:]
     assert "prompt_tokens" in out and "NOT longer than the window" in out, out[-1500:]
 
-def test_r6_late_drift_is_warn_rc0(tmp_path):
-    """> R6c: divergence at token 50 (past the 32-tokens fail window) ->
-    WARN, rc 0 (numeric drift is legal across prefix-cache paths)."""
+def test_r6_late_near_tie_fork_is_pass_rc0(tmp_path):
+    """> R6c (r34.2 semantics): T2 forks at token 50 at a NEAR-TIE (0.1-nat
+    gap, the pattern the engine shows against itself on hardware) -> PASS,
+    rc 0, and the row shows the fork position 'k=50'. The old positional
+    window called this WARN; the size of the fork is what matters."""
     srv, port = _start_api(tmp_path)
     _Stub.read_events = True
     _Stub.delay_first_byte = 1.0       # C's early-abort gate stays green
+    _Stub.tie_at = 50
+    _Stub.fork_phases = "d2"
+    _Stub.prompt_tokens = 4000
+    try:
+        p, _ = _run_pr(tmp_path, port)
+    finally:
+        srv.shutdown()
+    out = p.stdout + p.stderr
+    assert p.returncode == 0, f"a near-tie fork is engine noise -> rc 0:\n{out[-1500:]}"
+    assert "D result: PASS" in out and "k=50 P=0.20" in out, out[-1500:]
+
+def test_r6_late_confident_substitution_is_fail_rc1(tmp_path):
+    """> R6c (r34.2): a CONFIDENT different token at position 50 (disjoint
+    top-5) is corruption however late it comes -> FAIL, rc 1. The old window
+    forgave anything after token 32."""
+    srv, port = _start_api(tmp_path)
+    _Stub.read_events = True
+    _Stub.delay_first_byte = 1.0
     _Stub.drift = 50
     _Stub.prompt_tokens = 4000
     try:
@@ -576,12 +683,12 @@ def test_r6_late_drift_is_warn_rc0(tmp_path):
     finally:
         srv.shutdown()
     out = p.stdout + p.stderr
-    assert p.returncode == 0, f"WARN is still rc 0:\n{out[-1500:]}"
-    assert "WARN" in out and "first diff token 50" in out, out[-1500:]
+    assert p.returncode == 1, f"late confident drift -> exit 1:\n{out[-1500:]}"
+    assert "D result: FAIL" in out and "k=50 P>=" in out, out[-1500:]
 
 def test_r6_early_drift_is_fail_rc1(tmp_path):
-    """> R6c: divergence at token 10 (inside the fail window) -> FAIL (corrupt
-    recovery), rc 1."""
+    """> R6c: a confident different token at position 10 -> FAIL (corrupt
+    recovery), rc 1; the row names the fork 'k=10'."""
     srv, port = _start_api(tmp_path)
     _Stub.read_events = True
     _Stub.delay_first_byte = 1.0       # C's early-abort gate stays green
@@ -593,36 +700,38 @@ def test_r6_early_drift_is_fail_rc1(tmp_path):
         srv.shutdown()
     out = p.stdout + p.stderr
     assert p.returncode == 1, f"early drift -> exit 1:\n{out[-1500:]}"
-    assert "FAIL" in out and "first diff token 10" in out, out[-1500:]
+    assert "D result: FAIL" in out and "k=10 P>=" in out, out[-1500:]
+    assert "(corrupt recovery)" in out, out[-1500:]
 
 def test_r6_unequal_length_reports_shorter_answer_len():
-    """> R6c: when one answer is a strict prefix of the other (identical
-    common part, different length), the divergence index is the length of
-    the SHORTER answer -- never -1. Verdict: WARN when that index is >= 24
-    (word threshold), else FAIL. Direct unit call of the d_compare block
-    (extracted from the real script)."""
+    """> R6c: when one answer is a strict prefix of the other (same common
+    part, different length), the divergence index is the length of the
+    SHORTER answer -- never -1 -- and such an answer is never a PASS (WARN:
+    the stop decision has no logprob). Direct call of the real
+    scripts/kvp_judge.py (r34.2 replaced d_compare)."""
     import tempfile, json as _json
-    src = (ROOT / "scripts" / "test-pr-checks.sh").read_text()
-    anchor = "d_compare(){"
-    py_start = src.index("python3 - <<'PYEOF'", src.index(anchor))
-    py_body = src[src.index("\n", py_start) + 1:
-                  src.index("\nPYEOF", py_start)]
-    base = [f"w{i}" for i in range(40)]         # 40 words in T0
-    t0 = {"text": " ".join(base), "tokens": []}
-    t1 = {"text": " ".join(base), "tokens": []}
-    t2 = {"text": " ".join(base[:30]), "tokens": []}   # strict prefix, 30 words
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import kvp_judge as J
+
+    def mk(n):
+        return {"text": "", "reasoning": "",
+                "tokens": [f"w{i}" for i in range(n)], "lps": [-0.05] * n,
+                "top": [[[f"w{i}", -0.05], [f"a{i}", -1.5]] for i in range(n)]}
+    m = J.pair(mk(40), mk(30))
+    assert m["k"] == 30 and m["k"] != -1, m          # min(40, 30) = 30
     with tempfile.TemporaryDirectory() as td:
-        f0, f1, f2 = (Path(td) / f for f in ("t0.json", "t1.json", "t2.json"))
-        for f, d in ((f0, t0), (f1, t1), (f2, t2)):
-            f.write_text(_json.dumps(d))
-        env = dict(os.environ, KVP_F0=str(f0), KVP_F1=str(f1),
-                   KVP_F2=str(f2), KVP_TAG="unit", KVP_PT="100")
-        r = subprocess.run(["python3", "-"], input=py_body,
-                           capture_output=True, text=True, env=env)
+        f = {n: Path(td) / f"{n}.json" for n in ("t0", "t1", "t2")}
+        f["t0"].write_text(_json.dumps(mk(40))); f["t1"].write_text(_json.dumps(mk(40)))
+        f["t2"].write_text(_json.dumps(mk(30)))
+        spec = Path(td) / "spec.json"
+        spec.write_text(_json.dumps({"items": [{"tag": "unit", "pt": 100,
+            "refs": {"T0": str(f["t0"]), "T1": str(f["t1"])}, "test": ["T2", str(f["t2"])]}]}))
+        r = subprocess.run(["python3", str(ROOT / "scripts" / "kvp_judge.py"), str(spec)],
+                           capture_output=True, text=True)
     out = r.stdout
     assert "-1" not in out, f"never -1:\n{out}"
-    assert "first diff word 30" in out, out          # min(40, 30) = 30
-    assert "WARN" in out, f"30 >= 24 word threshold -> WARN:\n{out}"
+    assert "ends at 30 (len 40/30)" in out, out
+    assert "JUDGE verdict=WARN" in out, f"a shorter answer is never PASS:\n{out}"
 
 # ===========================================================================
 # R7: TEST MODE banner; SKIP_RESTART -> D SKIPPED, never PASS

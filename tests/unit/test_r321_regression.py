@@ -308,48 +308,56 @@ def test_r6_chunk_fallback_removed():
         "the missing-chunk-size INCONCLUSIVE guard must exist"
 
 
+def _judge_cli(tmp, t0, t1, t2):
+    """r34.2: the real scripts/kvp_judge.py on three answers (T0/T1 refs, T2
+    under test) -> (stdout, result dict)."""
+    f = {}
+    for n, d in (("t0", t0), ("t1", t1), ("t2", t2)):
+        f[n] = Path(tmp) / f"{n}.json"
+        f[n].write_text(json.dumps(d))
+    spec = Path(tmp) / "spec.json"
+    spec.write_text(json.dumps({"items": [{"tag": "unit", "pt": 100,
+        "refs": {"T0": str(f["t0"]), "T1": str(f["t1"])}, "test": ["T2", str(f["t2"])]}]}))
+    r = subprocess.run(["python3", str(PRC.parent / "kvp_judge.py"), str(spec)],
+                       capture_output=True, text=True)
+    return r.stdout, json.loads(Path(str(spec) + ".result.json").read_text())
+
+
+def _lp(toks):
+    return {"lps": [-0.05] * len(toks),
+            "top": [[[t, -0.05], ["alt", -1.5]] for t in toks]}
+
+
 def test_r6_partial_logprobs_compared_by_words():
     """> R6: T0/T1 carry logprobs but T2 does not -> token comparison is NOT
-    used for a subset: all three fall back to words and the column says so.
-    Direct call of the real d_compare block."""
-    src = PRC.read_text()
-    py_start = src.index("python3 - <<'PYEOF'", src.index("d_compare(){"))
-    py_body = src[src.index("\n", py_start) + 1: src.index("\nPYEOF", py_start)]
-    words = [f"w{i}" for i in range(40)]
-    t0 = {"text": " ".join(words), "tokens": ["t"] * 40}
-    t1 = {"text": " ".join(words), "tokens": ["t"] * 40}
-    t2 = {"text": " ".join(words), "tokens": []}   # NO logprobs on T2
+    used for a subset: all three fall back to WORDS and the reason says so.
+    (r34.2: direct call of the real kvp_judge.py, which replaced d_compare.)
+    T0/T1 tokens ('t' x 40) differ from the words on purpose: comparing the
+    tokens of one run with the words of another would never match."""
     import tempfile
+    words = [f"w{i}" for i in range(40)]
+    t0 = dict({"text": " ".join(words), "tokens": ["t"] * 40}, **_lp(["t"] * 40))
+    t1 = dict(t0)
+    t2 = {"text": " ".join(words), "tokens": [], "lps": [], "top": []}   # NO logprobs on T2
     with tempfile.TemporaryDirectory() as td:
-        f0, f1, f2 = (Path(td) / n for n in ("t0.json", "t1.json", "t2.json"))
-        for f, d in ((f0, t0), (f1, t1), (f2, t2)):
-            f.write_text(json.dumps(d))
-        env = dict(os.environ, KVP_F0=str(f0), KVP_F1=str(f1),
-                   KVP_F2=str(f2), KVP_TAG="unit", KVP_PT="100")
-        r = subprocess.run(["python3", "-"], input=py_body,
-                           capture_output=True, text=True, env=env)
-    out = r.stdout
-    assert "identical (word)" in out, f"all-three-word comparison expected:\n{out}"
-    assert "(token)" not in out, f"no token comparison when T2 lacks logprobs:\n{out}"
+        out, res = _judge_cli(td, t0, t1, t2)
+        why = res["items"][0]["why"]
+        assert res["verdict"] == "PASS" and "same words" in why, f"word fallback for all three:\n{out}\n{why}"
+        assert "same tokens" not in why, why
+        out2, res2 = _judge_cli(td, t0, t1, dict(t2, text=" ".join(words[:39] + ["X"])))
+    assert res2["verdict"] == "INCONCLUSIVE" and "cannot be told" in res2["items"][0]["why"], out2
 
 
 def test_r6_all_logprobs_compared_by_tokens():
-    """> R6: all three carry logprobs -> token comparison is used (column 'token')."""
-    src = PRC.read_text()
-    py_start = src.index("python3 - <<'PYEOF'", src.index("d_compare(){"))
-    py_body = src[src.index("\n", py_start) + 1: src.index("\nPYEOF", py_start)]
-    toks = [f"t{i}" for i in range(40)]
-    t = {"text": "ignored", "tokens": toks}
+    """> R6: all three carry logprobs -> the token-level logprob measurement
+    is used: identical answers -> 'no fork', P=0, PASS."""
     import tempfile
+    toks = [f"t{i}" for i in range(40)]
+    t = dict({"text": "ignored", "tokens": toks}, **_lp(toks))
     with tempfile.TemporaryDirectory() as td:
-        f0, f1, f2 = (Path(td) / n for n in ("t0.json", "t1.json", "t2.json"))
-        for f in (f0, f1, f2):
-            f.write_text(json.dumps(t))
-        env = dict(os.environ, KVP_F0=str(f0), KVP_F1=str(f1),
-                   KVP_F2=str(f2), KVP_TAG="unit", KVP_PT="100")
-        r = subprocess.run(["python3", "-"], input=py_body,
-                           capture_output=True, text=True, env=env)
-    assert "identical (token)" in r.stdout, r.stdout
+        out, res = _judge_cli(td, t, t, t)
+    assert "T0~T2 no fork P=0.00" in out and res["verdict"] == "PASS", out
+    assert res["items"][0]["Q"] == 0.0, res
 
 
 # ===========================================================================

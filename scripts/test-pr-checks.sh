@@ -11,14 +11,17 @@
 #           wait for L2 store events;
 #   one FULL restart (engine first -- round 46; IPC pre-flight -- round 79);
 #   C (#4136): round k aborts 4 streams over prefix k at random 0..X ms,
-#           ENGINE-log checks + L2 checks + stuck requests + same answer,
-#           and disk evidence: L2 prefetch-load events must be > 0 or the
-#           scenario is INCONCLUSIVE (no L2 reads = the retrieve never hit
-#           disk = nothing was proven);
-#   D (#5972): T2 over the SAME prompts after the restart, token-level
-#           comparison (logprobs when available, words otherwise), FAIL when
-#           the first divergence is inside 32 units, WARN later; zero L2
-#           reads after the restart -> INCONCLUSIVE; L2 store failures -> FAIL.
+#           ENGINE-log checks + L2 checks + stuck requests + the plain
+#           answer after the series judged against the warm-up answer and a
+#           salted cold control (kvp_judge.py), and disk evidence: L2
+#           prefetch-load events must be > 0 or the scenario is INCONCLUSIVE
+#           (no L2 reads = the retrieve never hit disk = nothing was proven);
+#   D (#5972): T2 over the SAME prompts after the restart, judged by
+#           kvp_judge.py (logprob distance in nats against the noise floor of
+#           T0/T1 and a salted cold T3 -- r34.2; the position of a fork alone
+#           means nothing on this engine); zero L2 reads or cached_tokens=0
+#           -> INCONCLUSIVE; L2 store failures -> FAIL (INCONCLUSIVE when
+#           caused by L1 allocation -- r34.1).
 #
 # Verdicts: FAIL=1, INCONCLUSIVE=5, PASS/WARN=0. Report: a timestamped file
 # PLUS live/pr-checks-report.md as the latest copy (old reports kept).
@@ -38,7 +41,8 @@ _kvp_load_env "$ROOT"
 # not a hardware proof; see the same rule in restart-lib.sh).
 TEST_MODE_VARS=""
 for _v in PR_CHECKS_SKIP_RESTART PR_CHECKS_ROUNDS PR_CHECKS_SETTLE \
-          PR_CHECKS_ABORT_MAX_MS PR_CHECKS_ABORT_MIN_MS PR_CHECKS_MIN_EARLY_ABORT_PCT; do
+          PR_CHECKS_ABORT_MAX_MS PR_CHECKS_ABORT_MIN_MS PR_CHECKS_MIN_EARLY_ABORT_PCT \
+          PR_CHECKS_JUDGE_PASS_ABS PR_CHECKS_JUDGE_FAIL_ABS; do
   if [ -n "${!_v:-}" ]; then
     TEST_MODE_VARS="$TEST_MODE_VARS $_v"
   fi
@@ -100,6 +104,9 @@ MIN_EARLY_PCT="${PR_CHECKS_MIN_EARLY_ABORT_PCT:-50}"
 OUTDIR="${PR_CHECKS_OUTDIR:-${KVP_LIVE_DIR:-$ROOT/live}/pr-checks-$(date -u +%Y%m%dT%H%M%SZ)}"
 mkdir -p "$OUTDIR"
 LIVE_DIR="${KVP_LIVE_DIR:-$ROOT/live}"
+# r34.1: ONE live dir for this script AND everything it calls (restart-lib.sh,
+# start-cache.sh) -- the restart used to compute its own and died under set -u.
+export KVP_LIVE_DIR="$LIVE_DIR"
 # r32.1 R8: collision-safe report name -- two runs inside the same UTC second
 # must NOT overwrite each other (the old fixed <ts>.md could be clobbered).
 REPORT_TS_BASE="$LIVE_DIR/pr-checks-report-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -176,10 +183,13 @@ export SERVED_MODEL_NAME
 echo "  served model: $SERVED_MODEL_NAME"
 # chat(): non-stream single-turn probe. The prompt travels via FILE (argv is
 # capped at 128 KiB and world-readable); answer + usage land in <path>.json.
-chat(){ # chat <out.json> <prompt-file> <phase> [max_tokens] [logprobs]
-  local out="$1" pfile="$2" phase="$3" mt="${4:-64}" lp="${5:-false}"
+chat(){ # chat <out.json> <prompt-file> <phase> [max_tokens] [logprobs] [cache_salt]
+  # r34.2: an optional cache_salt makes the request a GUARANTEED cold compute
+  # (vLLM mixes it into the prefix-cache block hashes, LMCache MP into its
+  # object keys: tracker.cache_salt = request.cache_salt) -- the cold control.
+  local out="$1" pfile="$2" phase="$3" mt="${4:-64}" lp="${5:-false}" salt="${6:-}"
   KVP_URL="$API" KVP_PFILE="$pfile" KVP_OUT="$out" KVP_PHASE="$phase" \
-  KVP_MT="$mt" KVP_LP="$lp" python3 - <<'PYEOF'
+  KVP_MT="$mt" KVP_LP="$lp" KVP_SALT="$salt" python3 - <<'PYEOF'
 import json,os,sys,urllib.request,urllib.error
 api=os.environ["KVP_URL"]
 prompt=open(os.environ["KVP_PFILE"]).read()
@@ -199,9 +209,13 @@ req_obj={
 # r34 R1: vLLM (pinned 8e2beaa3) REJECTS top_logprobs>0 without logprobs=true
 # with HTTP 400 ("when using `top_logprobs`, `logprobs` must be set to true.")
 # -- send the pair only together, never top_logprobs alone.
+# r34.2: top_logprobs=5 -- kvp_judge.py measures HOW FAR two next-token
+# distributions are apart (the size of a fork), not where the first one is.
 if os.environ["KVP_LP"]=="true":
     req_obj["logprobs"]=True
-    req_obj["top_logprobs"]=1
+    req_obj["top_logprobs"]=5
+if os.environ.get("KVP_SALT"):
+    req_obj["cache_salt"]=os.environ["KVP_SALT"]
 body=json.dumps(req_obj).encode()
 req=urllib.request.Request(api+"/v1/chat/completions",data=body,
   headers={"Authorization":"Bearer "+os.environ["KVP_KEY"],
@@ -222,13 +236,21 @@ try:
     # (older builds: reasoning_content); with a short max_tokens `content`
     # is often EMPTY -- keep both so word-level fallbacks see real text.
     rsn=msg.get("reasoning") or msg.get("reasoning_content") or ""
-    toks=[]
+    toks=[]; lps=[]; top=[]
     lp=ch.get("logprobs")
     if isinstance(lp,dict):
-        toks=[(c.get("token") or "") for c in (lp.get("content") or [])]
+        for c in (lp.get("content") or []):
+            toks.append(c.get("token") or "")
+            lps.append(c.get("logprob"))
+            top.append([[t.get("token") or "", t.get("logprob")]
+                        for t in (c.get("top_logprobs") or [])])
+    if any(v is None for v in lps):
+        lps=[]; top=[]
     usage=o.get("usage") or {}
     open(os.environ["KVP_OUT"],"w").write(json.dumps({
-        "text":txt,"reasoning":rsn,"tokens":toks,
+        "text":txt,"reasoning":rsn,"tokens":toks,"lps":lps,"top":top,
+        "finish_reason":ch.get("finish_reason"),
+        "cache_salt":req_obj.get("cache_salt"),
         "completion_tokens":usage.get("completion_tokens"),
         "prompt_tokens":usage.get("prompt_tokens"),
         "cached_tokens":(usage.get("prompt_tokens_details") or {}).get("cached_tokens"),
@@ -375,10 +397,39 @@ aborted by client
 disconnected by peer
 ALLEOF
 engine_errors(){ log_since | grep -aE '(^|[^A-Za-z])ERROR([^A-Za-z]|$)' | grep -Fv -f "$C_ALLOWED" | grep -v '^$' || true; }
-l2_failures(){ # kotlin-store scanner over the cache-server log since a mark
-  local _r=0
-  kvp_scan_l2_failures "$LOG" "$1" >/dev/null 2>&1 || _r=$?
-  [ "$_r" -eq 1 ] && echo 1 || echo 0
+l2_failures(){ # L2 store-failure scanner over the cache-server log since a mark
+  # r34.1: the scanner's evidence block (first failing line + its traceback)
+  # is KEPT in $OUTDIR/l2-failures-<mark>.txt -- it used to go to /dev/null,
+  # so the hardware INCONCLUSIVE named no cause (found later by hand: serde
+  # temp alloc failed in a fragmented L1). Prints 1/0 as before.
+  local _r=0 _f="$OUTDIR/l2-failures-$1.txt"
+  kvp_scan_l2_failures "$LOG" "$1" >"$_f" 2>&1 || _r=$?
+  if [ "$_r" -eq 1 ]; then echo 1; else rm -f "$_f"; echo 0; fi
+}
+# r34.1: the scanner block starts AT the first "Store task N ... failed" line --
+# the CAUSE is logged one line EARLIER ("Serde wrapper: temp alloc failed",
+# "Failed to batched allocate ... no enough memory"), so the block alone shows
+# only a huge key list. The summary greps the cause lines explicitly.
+L2_ALLOC_RE='Serde wrapper: temp alloc failed|Failed to batched allocate'
+L2_TASKFAIL_RE='Store task [0-9]+ to adapter [0-9]+ failed|Serde task [0-9]+ \((SERIALIZE|DESERIALIZE)\) failed'
+l2_failure_is_alloc(){ # 1 when L1 (RAM) allocation failures were logged since the mark
+  local _a
+  _a="$(srv_since "$1" | grep -acE "$L2_ALLOC_RE" || true)"
+  if [ "${_a:-0}" -gt 0 ]; then echo 1; else echo 0; fi
+}
+l2_failure_evidence(){ # one line for a message; full summary -> $OUTDIR/l2-failures-<mark>.summary.txt
+  local _m="$1" _s="$OUTDIR/l2-failures-$1.summary.txt" _n _a
+  _n="$(srv_since "$_m" | grep -acE "$L2_TASKFAIL_RE" || true)"
+  _a="$(srv_since "$_m" | grep -acE "$L2_ALLOC_RE" || true)"
+  {
+    echo "failed L2 store/serde tasks: ${_n:-0}; L1 allocation failures: ${_a:-0}"
+    srv_since "$_m" | grep -aE "$L2_ALLOC_RE|$L2_TASKFAIL_RE" | head -n 6 | cut -c1-240 || true
+    if [ -s "$OUTDIR/l2-failures-$_m.txt" ]; then
+      echo "--- kvp_scan_l2_failures block:"
+      cat "$OUTDIR/l2-failures-$_m.txt"
+    fi
+  } > "$_s"
+  printf '%s -- evidence: %s' "$(head -n 4 "$_s" | cut -c1-200 | tr '\n' ' ' | tr -s ' ')" "$_s"
 }
 l2_stores_ok(){ # L2 store success events since a mark (warmup proof)
   srv_since "$1" | grep -ac 'L2 store completed: adapter [0-9]*, [1-9][0-9]* succeeded, 0 failed' || true
@@ -404,54 +455,45 @@ except Exception:
     print("NA NA")
 PYEOF
 }
-# d_compare(): token-level comparison (R6c). Uses logprobs tokens when the
-# server returned them, WORDS otherwise (threshold 24 units then). Unequal
-# lengths with a matching common part: divergence index = length of the
-# SHORTER answer (never -1). Prints a report line and a verdict word.
-d_compare(){ # d_compare <tag> <t0.json> <t1.json> <t2.json> [<prompt-tokens>]
-  local tag="$1" f0="$2" f1="$3" f2="$4" pt="${5:-?}"
-  KVP_F0="$f0" KVP_F1="$f1" KVP_F2="$f2" KVP_TAG="$tag" KVP_PT="$pt" python3 - <<'PYEOF'
-import json,os
-def load(p):
-    return json.load(open(p))
-t0,t1,t2=load(os.environ["KVP_F0"]),load(os.environ["KVP_F1"]),load(os.environ["KVP_F2"])
-tag,pt=os.environ["KVP_TAG"],os.environ["KVP_PT"]
-def units(x):
-    if x.get("tokens"):
-        return x["tokens"], "token"
-    return (x.get("text") or "").split(), "word"
-# r32.1 R6: use token comparison ONLY when ALL THREE answers carry logprobs;
-# if any of T0/T1/T2 lacks them, fall back to WORDS for all three (mixing
-# token-level for some and word-level for others gives non-comparable indices).
-_have=[bool(t.get("tokens")) for t in (t0,t1,t2)]
-use_tokens=all(_have)
-def maybe(x):
-    if use_tokens:
-        return x.get("tokens") or [], "token"
-    return ((x.get("reasoning") or "")+" "+(x.get("text") or "")).split(), "word"
-a,kind=maybe(t0); b,_=maybe(t1); c,_=maybe(t2)
-THR=32 if kind=="token" else 24
-if not a and not b and not c:
-    print(f"| {tag} | {pt} | 0 {kind}s | nothing to compare (empty answers, no logprobs) | INCONCLUSIVE |")
-    raise SystemExit(0)
-def firstdiff(x,y):
-    n=min(len(x),len(y))
-    for i in range(n):
-        if x[i]!=y[i]:
-            return i
-    return min(len(x),len(y))   # one answer is a prefix of the other
-d_ab=firstdiff(a,b) if a!=b else None
-d_ac=firstdiff(a,c) if a!=c else None
-w=None
-for d in (d_ab,d_ac):
-    if d is None: continue
-    if w is None or d<w: w=d
-if w is None:
-    print(f"| {tag} | {pt} | {len(a)} {kind}s | identical ({kind}) | PASS |")
-else:
-    verdict="FAIL" if w<THR else "WARN"
-    print(f"| {tag} | {pt} | {len(a)} {kind}s | first diff {kind} {w} | {verdict} |")
+# ---------------------------------------------------------------------------
+# r34.2: answers are judged by scripts/kvp_judge.py -- the SIZE of the
+# difference between next-token distributions (nats), against a noise floor
+# measured on reference runs that did not touch the path under test. The old
+# d_compare ("first divergent token inside 32 tokens = FAIL") called every
+# hardware prompt corrupt: the engine forks from ITSELF at a near-tie (T0 vs T1,
+# no disk, diverged at token 7-23 on 2026-12-06). See kvp_judge.py's doc.
+# ---------------------------------------------------------------------------
+JUDGE_PASS_ABS="${PR_CHECKS_JUDGE_PASS_ABS:-1.0}"
+JUDGE_FAIL_ABS="${PR_CHECKS_JUDGE_FAIL_ABS:-4.0}"
+# one random salt per run; every cold control gets its own suffix
+CTRL_SALT="kvpctrl-$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+json_raw(){ # like json_get, but prints "null" for a missing/None field
+  python3 -c 'import json,sys;v=json.load(open(sys.argv[1])).get(sys.argv[2]);print("null" if v is None else v)' "$1" "$2" 2>/dev/null || echo null
+}
+judge_run(){ # judge_run <spec.json> <items-file>  (items: tag|pt|NAME=path|REF=path,REF=path)
+  python3 - "$2" "$1" "$JUDGE_PASS_ABS" "$JUDGE_FAIL_ABS" <<'PYEOF'
+import json,sys
+items=[]
+for l in open(sys.argv[1]).read().splitlines():
+    if not l.strip():
+        continue
+    tag,pt,test,refs=l.split("|",3)
+    tn,tp=test.split("=",1)
+    rd={}
+    for r in refs.split(","):
+        if r:
+            n,p=r.split("=",1); rd[n]=p
+    items.append({"tag":tag,"pt":int(pt) if pt.isdigit() else pt,"refs":rd,"test":[tn,tp]})
+json.dump({"pass_abs":float(sys.argv[3]),"fail_abs":float(sys.argv[4]),"items":items},
+          open(sys.argv[2],"w"))
 PYEOF
+  python3 "$HERE/kvp_judge.py" "$1"
+}
+judge_items(){ # judge_items <spec.json> -> "tag|VERDICT|why" per item
+  python3 -c 'import json,sys
+r=json.load(open(sys.argv[1]+".result.json"))
+for it in r["items"]:
+    print("%s|%s|%s" % (it["tag"], it["verdict"], it.get("why","")))' "$1"
 }
 # ---------------------------------------------------------------------------
 # r34 R7/R8/R9: token targets and prompt sizing.
@@ -499,17 +541,40 @@ echo "== WARMUP: $C_ROUNDS unique prefixes + D prompts (T0/T1) =="
 eng_since_now
 W_MARK="$(log_size)"
 mk_prefix(){ # mk_prefix <idx> <target-chars> <outfile>  (unique marker at the START)
+  # r34.2: the body is NO LONGER one phrase repeated hundreds of times. With
+  # identical chunks a misplaced/swapped/stale chunk restored from disk changes
+  # almost nothing in the answer, so D could not see the bugs #5972 is about.
+  # Every line now differs (numbers, word pairs), and an access code in the
+  # FIRST chunk is asked for in the question, so the answer depends on KV that
+  # sits far inside the restored region. The calibration probe uses the same
+  # generator, so the chars/token rate still matches.
   KVP_IDX="$1" KVP_CHARS="$2" KVP_OUT="$3" python3 - <<'PYEOF'
-import os
+import hashlib,os
 idx=os.environ["KVP_IDX"]; target=int(os.environ["KVP_CHARS"])
-head=f"RUN{idx}-{os.urandom(4).hex()} tag-unique-start. Task background: "
-tail=f"Remember this text.\nQ: short note {idx}."
-unit="sikkatu body %s. " % idx
-reps=max(1,-(-(target-len(head)-len(tail))//len(unit)))
-open(os.environ["KVP_OUT"],"w").write(head+unit*reps+tail)
+tag=os.urandom(4).hex()
+w=["amber","birch","cobalt","delta","ember","fjord","garnet","harbor","indigo",
+   "juniper","kestrel","lumen","marble","nectar","onyx","pewter","quartz","raven",
+   "saffron","tundra","umber","velvet","willow","xenon","yarrow","zephyr"]
+h=int(hashlib.sha256((idx+tag).encode()).hexdigest(),16)
+code="%s-%d-%s" % (w[h%26].upper(), 1000+h%9000, w[(h//26)%26].upper())
+head=f"RUN{idx}-{tag} tag-unique-start. Access code for {idx}: {code}. Task background: "
+tail=f"\nRemember this text.\nQ: what is the access code for {idx}? Then write a short note {idx}."
+# Never EXCEED the target (a sub-chunk probe must stay sub-chunk): stop
+# before the line that would overshoot; at least one line is always written.
+body=[]; size=len(head)+len(tail); n=0
+while True:
+    n+=1
+    line=("Line %d: item %s.%d sits in rack %d next to the %s %s crate. "
+          % (n, idx, n, (n*37+h)%997, w[(h+n*7)%26], w[(h+n*11)%26]))
+    if body and size+len(line) > target:
+        break
+    body.append(line); size+=len(line)
+open(os.environ["KVP_OUT"],"w").write(head+"".join(body)+tail)
 PYEOF
 }
-# calibration probe (NOT counted by the warm-up gate -- it only measures the rate)
+# calibration probe: measures the chars/token rate. Its prompt is unique, so
+# LMCache stores its full chunks like any warm-up prompt -- the warm-up gate
+# below counts them on BOTH sides (expected minimum and stored sum).
 PROBE="$OUTDIR/w-probe.txt"
 mk_prefix 0 2000 "$PROBE"
 chat "$OUTDIR/w-probe.json" "$PROBE" warmup 16 >/dev/null \
@@ -565,7 +630,11 @@ l2_stored_keys(){ # sum of succeeded keys in "L2 store completed" lines since a 
   srv_since "$1" | grep -aoE 'L2 store completed: adapter [0-9]+, [0-9]+ succeeded, 0 failed' \
     | awk '{ s += $6 } END { print s + 0 }' || true
 }
-WARMUP_KEYS_MIN=0
+# r34.2: the stored sum starts at W_MARK, BEFORE the probe, so the probe's own
+# chunks are in it; they must be in the minimum too, or they pad the sum and a
+# warm-up missing up to that many chunks still passes (seen once the probe
+# stopped being one phrase repeated: its chunks alone covered the deficit).
+WARMUP_KEYS_MIN=$(( (PT - 1) / LMC_CHUNK ))
 for _p in $C_PTS $D_PTS; do
   WARMUP_KEYS_MIN=$(( WARMUP_KEYS_MIN + (_p - 1) / LMC_CHUNK ))
 done
@@ -578,7 +647,10 @@ for w in $(seq 1 24); do
 done
 echo "  L2 chunks stored after warm-up: $STORED (minimum $WARMUP_KEYS_MIN)"
 if [ "$(l2_failures "$W_MARK")" != "0" ]; then
-  INCONC "L2 store FAILURES during the warm-up (kvp_scan_l2_failures) -- the disk path is broken before the PR checks even start; fix L2 first (bash scripts/kvp status)"
+  if [ "$(l2_failure_is_alloc "$W_MARK")" = "1" ]; then
+    INCONC "L2 store FAILURES during the warm-up (kvp_scan_l2_failures), caused by L1 (RAM) allocation failures in the cache server -- an infrastructure limit, NOT the PRs: $(l2_failure_evidence "$W_MARK"). Fix: give L1 headroom (lower LMCACHE_EVICTION_TRIGGER_WATERMARK, e.g. 0.75; check that no KVP_EVICT_TRIGGER_WATERMARK in configs/generic/cache.env.local overrides it), restart the stack (bash scripts/kvp down && bash scripts/kvp up), rerun"
+  fi
+  INCONC "L2 store FAILURES during the warm-up (kvp_scan_l2_failures) -- the disk path is broken before the PR checks even start: $(l2_failure_evidence "$W_MARK"). Fix L2 first (bash scripts/kvp status)"
 fi
 [ "${STORED:-0}" -ge "$WARMUP_KEYS_MIN" ] || INCONC "only $STORED of >= $WARMUP_KEYS_MIN expected chunks were stored to L2 after the warm-up -- the warmup is INCOMPLETE, disk retrieve cannot be proven later (note: if LMCACHE_LOG_LEVEL is not DEBUG the store-completion lines may not appear in the log at all -- check that first)"
 # ---- ONE full restart (R1) -- after it the prefixes live on DISK only -----
@@ -692,8 +764,16 @@ $(printf '%s\n' "$C_ERRS" | head -5 | sed 's/^/    /')"
 fi
 C_L2FAIL="$(l2_failures "$C_MARK")"
 if [ "$C_L2FAIL" != "0" ]; then
-  C_VERDICT="FAIL"; C_NOTES="$C_NOTES
-- kvp_scan_l2_failures reports an L2 store failure during scenario C"
+  # r34.1: an L1 (RAM) allocation failure is an infrastructure limit of the
+  # cache server, not evidence against #4136 -- INCONCLUSIVE (never PASS while
+  # persistence writes fail), not FAIL. Any other store failure stays FAIL.
+  if [ "$(l2_failure_is_alloc "$C_MARK")" = "1" ]; then
+    [ "$C_VERDICT" = "FAIL" ] || C_VERDICT="INCONCLUSIVE"; C_NOTES="$C_NOTES
+- kvp_scan_l2_failures reports an L2 store failure during scenario C, caused by L1 (RAM) allocation failures -- infrastructure, not attributed to #4136: $(l2_failure_evidence "$C_MARK")"
+  else
+    C_VERDICT="FAIL"; C_NOTES="$C_NOTES
+- kvp_scan_l2_failures reports an L2 store failure during scenario C: $(l2_failure_evidence "$C_MARK")"
+  fi
 fi
 read -r C_RUN C_WAIT <<<"$(stuck_requests)"
 if [ "$C_RUN" = "NA" ]; then
@@ -703,36 +783,63 @@ elif [ "$C_RUN" != "0" ] || [ "$C_WAIT" != "0" ]; then
   C_VERDICT="FAIL"; C_NOTES="$C_NOTES
 - stuck requests ${C_SETTLE}s after the aborts: running=$C_RUN waiting=$C_WAIT (must be 0 0)"
 fi
-# r34 R3: the "after" request uses the SAME max_tokens (64) and logprobs as the
-# warm-up "before" (w-c-1.json) and is compared token-level with the D window
-# (FAIL inside 32 tokens, WARN later) -- the old 16-vs-64 string compare was a
-# guaranteed false FAIL, and with --reasoning-parser both `content`s can be
-# EMPTY (a guaranteed false PASS).
-C_CMP=""
+# r34.2: "after" (post-restart, after the abort series) is judged by
+# kvp_judge.py against TWO references that never saw the aborts: the
+# pre-restart warm-up answer (w-c-1, cold) and a post-restart COLD control
+# (fresh cache_salt -> no prefix-cache and no LMCache hit). Same max_tokens 64
+# + logprobs everywhere (R3). Keeps "the plain answer CHANGED" for the FAIL.
+C_CMP=""; C_JLINE=""
 if chat "$OUTDIR/c-after.json" "$OUTDIR/c-prefix-1.txt" cafter 64 true >/dev/null; then
-  C_CMP="$(d_compare "c-prefix-1" "$OUTDIR/w-c-1.json" "$OUTDIR/w-c-1.json" "$OUTDIR/c-after.json" "$(json_get "$OUTDIR/w-c-1.json" prompt_tokens)")"
-  case "$C_CMP" in
-    *"| FAIL |"*) C_VERDICT="FAIL"; C_NOTES="$C_NOTES
-- the plain answer CHANGED after the abort series inside the fail window: $C_CMP" ;;
-    *"| INCONCLUSIVE |"*) [ "$C_VERDICT" = "PASS" ] && C_VERDICT="INCONCLUSIVE"; C_NOTES="$C_NOTES
-- before/after answers are both empty and carry no logprobs -- nothing to compare" ;;
-    *"| WARN |"*) C_NOTES="$C_NOTES
-- the answer diverged after the abort series LATE (possible numeric drift): $C_CMP" ;;
+  C_REFS="before=$OUTDIR/w-c-1.json"
+  if chat "$OUTDIR/c-cold.json" "$OUTDIR/c-prefix-1.txt" ccold 64 true "$CTRL_SALT-c1" >/dev/null; then
+    _cc="$(json_raw "$OUTDIR/c-cold.json" cached_tokens)"
+    if [ "$_cc" = "0" ] || [ "$_cc" = "null" ]; then
+      C_REFS="$C_REFS,cold=$OUTDIR/c-cold.json"
+    else
+      C_NOTES="$C_NOTES
+- the salted cold control reports cached_tokens=$_cc (it hit a cache) -- excluded from the references"
+    fi
+  else
+    C_NOTES="$C_NOTES
+- the salted cold control failed: $(chat_err "$OUTDIR/c-cold.json") -- judged against the warm-up answer only"
+  fi
+  printf 'c-prefix-1|%s|after=%s|%s\n' "$(json_get "$OUTDIR/w-c-1.json" prompt_tokens)" \
+    "$OUTDIR/c-after.json" "$C_REFS" > "$OUTDIR/c-judge.items"
+  C_JUDGE="$(judge_run "$OUTDIR/c-judge.json" "$OUTDIR/c-judge.items" 2>&1 || true)"
+  C_CMP="$(printf '%s\n' "$C_JUDGE" | grep '^| ' | head -n 1 || true)"
+  C_JLINE="$(printf '%s\n' "$C_JUDGE" | grep '^JUDGE ' | head -n 1 || true)"
+  C_JV="$(printf '%s\n' "$C_JLINE" | sed -n 's/^JUDGE verdict=\([A-Z]*\).*/\1/p')"
+  C_WHY="$(judge_items "$OUTDIR/c-judge.json" 2>/dev/null | head -n 1 | cut -d'|' -f3-)"
+  case "$C_JV" in
+    PASS) case "$C_WHY" in *"no logprobs"*) C_NOTES="$C_NOTES
+- before/after: $C_WHY" ;; esac ;;
+    FAIL) C_VERDICT="FAIL"; C_NOTES="$C_NOTES
+- the plain answer CHANGED after the abort series beyond the engine's own noise: $C_WHY" ;;
+    WARN) C_NOTES="$C_NOTES
+- before/after differ between the pass and the fail limit (review the numbers): $C_WHY" ;;
+    INCONCLUSIVE) [ "$C_VERDICT" = "FAIL" ] || C_VERDICT="INCONCLUSIVE"; C_NOTES="$C_NOTES
+- before/after cannot be judged: $C_WHY" ;;
+    *) [ "$C_VERDICT" = "FAIL" ] || C_VERDICT="INCONCLUSIVE"; C_NOTES="$C_NOTES
+- kvp_judge.py produced no verdict: $(printf '%s' "$C_JUDGE" | tail -n 3 | tr '\n' ' ')" ;;
   esac
 else
   C_VERDICT="FAIL"; C_NOTES="$C_NOTES
 - the post-scenario plain request failed: $(chat_err "$OUTDIR/c-after.json")"
 fi
+[ -n "$C_JLINE" ] && echo "  before/after $C_JLINE" || true
 echo "  C result: $C_VERDICT (aborts $C_LINES/$C_TOTAL, early $C_EARLY/$C_TOTAL after-byte $((C_TOTAL-C_EARLY)), disk reads $C_READS)"
 [ -n "$C_NOTES" ] && printf '%s\n' "$C_NOTES" | sed 's/^/  /' || true
 # ---------------------------------------------------------------------------
-# SCENARIO D (#5972): T2 (disk-backed) must regenerate T0 exactly. T0/T1 were
-# captured in the warm-up (before the restart); T2 uses the SAME prompts now.
-# Length proof (R6a): each prompt's prompt_tokens must reach the D token
-# target; shorter prompts -> INCONCLUSIVE. Disk proof (R6d): > 0 L2 reads
-# after the restart -> else INCONCLUSIVE. Divergence (R6c): tokens (or words
-# when logprobs are missing), FAIL inside 32/24 units, WARN later. L2 store
-# failures during D (R6e) -> FAIL. SKIP_RESTART -> SKIPPED (never PASS).
+# SCENARIO D (#5972): T2 (disk-backed) must answer like the runs that never
+# touched the disk. T0 (cold) / T1 (prefix cache) were captured in the warm-up
+# before the restart; T3 is a salted cold control after it; T2 uses the SAME
+# prompts through LMCache L2. Length proof (R6a): each prompt's prompt_tokens
+# must reach the D token target; shorter prompts -> INCONCLUSIVE. Disk proof
+# (R6d): > 0 L2 reads per T2 -> else INCONCLUSIVE. Divergence (r34.2):
+# kvp_judge.py measures the size of the difference in nats against the noise
+# floor of T0/T1/T3 (a fork position alone means nothing on this engine).
+# L2 store failures during D (R6e) -> FAIL (INCONCLUSIVE when caused by L1
+# allocation). SKIP_RESTART -> SKIPPED (never PASS).
 # ---------------------------------------------------------------------------
 echo "== SCENARIO D (#5972): incomplete-object recovery (T2 disk-backed) =="
 eng_since_now
@@ -741,7 +848,8 @@ eng_since_now
 # reads as D's and gave a false PASS when T2 read nothing from disk.
 D_MARK="$(log_size)"
 D_READS=0
-D_VERDICT="PASS"; D_NOTES=""; D_LINES=""
+D_VERDICT="PASS"; D_NOTES=""; D_LINES=""; D_JLINE=""
+: > "$OUTDIR/d-judge.items"
 D_PTS_ARR=($D_PTS)
 idx=0
 for i in 1 2 3; do
@@ -768,20 +876,55 @@ for i in 1 2 3; do
     fi
   fi
   D_READS=$(( D_READS + ${_r:-0} ))
-  line="$(d_compare "prompt-$i" "$OUTDIR/d-$i-t0.json" "$OUTDIR/d-$i-t1.json" "$OUTDIR/d-$i-t2.json" "$pt")"
-  D_LINES="$D_LINES
-$line"
-  case "$line" in
-    *"| FAIL |"*) D_VERDICT="FAIL"; D_NOTES="$D_NOTES
-- prompt $i: divergence inside the fail window (corrupt recovery)" ;;
-    *"| INCONCLUSIVE |"*) [ "$D_VERDICT" = "FAIL" ] || D_VERDICT="INCONCLUSIVE"; D_NOTES="$D_NOTES
-- prompt $i: answers empty and without logprobs -- nothing to compare" ;;
-    *"| WARN |"*)
-      [ "$D_VERDICT" = "PASS" ] && D_VERDICT="WARN"
+  # r34.2: usage.prompt_tokens_details.cached_tokens is the ENGINE's own word
+  # on how much of T2 came from a cache -- 0 means nothing was restored.
+  _c2="$(json_raw "$OUTDIR/d-$i-t2.json" cached_tokens)"
+  if [ "$_c2" = "0" ] && [ "$D_SKIPPED" != "1" ]; then
+    [ "$D_VERDICT" = "FAIL" ] || D_VERDICT="INCONCLUSIVE"; D_NOTES="$D_NOTES
+- prompt $i: T2 reports cached_tokens=0 -- the engine restored NOTHING for it, recovery was not exercised"
+  fi
+  # r34.2: T3 = the SAME prompt on the SAME (restarted) engine, COLD: a fresh
+  # cache_salt misses both the prefix cache and LMCache. T2 vs T3 differ only
+  # in where the prefix KV came from (disk vs compute) -- the cleanest control.
+  _refs="T0=$OUTDIR/d-$i-t0.json,T1=$OUTDIR/d-$i-t1.json"
+  if chat "$OUTDIR/d-$i-t3.json" "$OUTDIR/d-$i-prompt.txt" d3 64 true "$CTRL_SALT-d$i" >/dev/null; then
+    _c3="$(json_raw "$OUTDIR/d-$i-t3.json" cached_tokens)"
+    if [ "$_c3" = "0" ] || [ "$_c3" = "null" ]; then
+      _refs="$_refs,T3=$OUTDIR/d-$i-t3.json"
+    else
       D_NOTES="$D_NOTES
-- prompt $i: later divergence -- possible numeric drift" ;;
-  esac
+- prompt $i: the salted cold control T3 reports cached_tokens=$_c3 (it hit a cache) -- excluded from the references"
+    fi
+  else
+    D_NOTES="$D_NOTES
+- prompt $i: the salted cold control T3 failed: $(chat_err "$OUTDIR/d-$i-t3.json") -- judged against T0/T1 only"
+  fi
+  printf 'prompt-%s|%s|T2=%s|%s\n' "$i" "$pt" "$OUTDIR/d-$i-t2.json" "$_refs" >> "$OUTDIR/d-judge.items"
 done
+# r34.2: ONE judge call for all prompts -- the noise floor is the largest
+# reference-pair distance over ALL prompts (T0~T1, T0~T3, T1~T3).
+if [ -s "$OUTDIR/d-judge.items" ]; then
+  D_JUDGE="$(judge_run "$OUTDIR/d-judge.json" "$OUTDIR/d-judge.items" 2>&1 || true)"
+  D_LINES="$(printf '%s\n' "$D_JUDGE" | grep '^| ' || true)"
+  D_JLINE="$(printf '%s\n' "$D_JUDGE" | grep '^JUDGE ' | head -n 1 || true)"
+  if [ -z "$D_JLINE" ]; then
+    [ "$D_VERDICT" = "FAIL" ] || D_VERDICT="INCONCLUSIVE"; D_NOTES="$D_NOTES
+- kvp_judge.py produced no verdict: $(printf '%s' "$D_JUDGE" | tail -n 3 | tr '\n' ' ')"
+  else
+    while IFS='|' read -r _tag _v _why; do
+      case "$_v" in
+        PASS) case "$_why" in *"no logprobs"*) D_NOTES="$D_NOTES
+- $_tag: $_why" ;; esac ;;
+        FAIL) D_VERDICT="FAIL"; D_NOTES="$D_NOTES
+- $_tag: $_why (corrupt recovery)" ;;
+        INCONCLUSIVE) [ "$D_VERDICT" = "FAIL" ] || D_VERDICT="INCONCLUSIVE"; D_NOTES="$D_NOTES
+- $_tag: $_why" ;;
+        WARN) [ "$D_VERDICT" = "PASS" ] && D_VERDICT="WARN"; D_NOTES="$D_NOTES
+- $_tag: $_why -- review the numbers" ;;
+      esac
+    done < <(judge_items "$OUTDIR/d-judge.json" 2>/dev/null || true)
+  fi
+fi
 D_CACHED="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("cached_tokens"))' "$OUTDIR/d-1-t2.json" 2>/dev/null || echo NA)"
 echo "  L2 disk-read events during D: $D_READS, cached_tokens (T2 #1): $D_CACHED"
 if [ "$D_SKIPPED" = "1" ]; then
@@ -793,10 +936,19 @@ elif [ "${D_READS:-0}" -le 0 ]; then
 fi
 D_L2FAIL="$(l2_failures "$D_MARK")"
 if [ "$D_L2FAIL" != "0" ]; then
-  D_VERDICT="FAIL"; D_NOTES="$D_NOTES
-- kvp_scan_l2_failures reports an L2 store failure during scenario D"
+  # r34.1: an L1 (RAM) allocation failure is an infrastructure limit of the
+  # cache server, not evidence against #5972 -- INCONCLUSIVE (never PASS while
+  # persistence writes fail), not FAIL. Any other store failure stays FAIL.
+  if [ "$(l2_failure_is_alloc "$D_MARK")" = "1" ]; then
+    [ "$D_VERDICT" = "FAIL" ] || D_VERDICT="INCONCLUSIVE"; D_NOTES="$D_NOTES
+- kvp_scan_l2_failures reports an L2 store failure during scenario D, caused by L1 (RAM) allocation failures -- infrastructure, not attributed to #5972: $(l2_failure_evidence "$D_MARK")"
+  else
+    D_VERDICT="FAIL"; D_NOTES="$D_NOTES
+- kvp_scan_l2_failures reports an L2 store failure during scenario D: $(l2_failure_evidence "$D_MARK")"
+  fi
 fi
 echo "  D result: $D_VERDICT (L2 disk reads: $D_READS)"
+[ -n "$D_JLINE" ] && echo "  $D_JLINE" || true
 [ -n "$D_NOTES" ] && printf '%s\n' "$D_NOTES" | sed 's/^/  /' || true
 # ---------------------------------------------------------------------------
 # REPORT (R8). Wheel = the lmcache version INSIDE the running engine
@@ -830,17 +982,25 @@ SHA_5972="$(grep -A 10 '## PR #5972' "$ROOT/vendor/patches/lmcache/SOURCES.md" 2
   echo "- image label org.kvp.lmc-patch-4136: $(docker inspect -f '{{index .Config.Labels "org.kvp.lmc-patch-4136"}}' "$CONTAINER" 2>/dev/null || echo '<absent>')"
   echo "- image label org.kvp.lmc-patch-5972: $(docker inspect -f '{{index .Config.Labels "org.kvp.lmc-patch-5972"}}' "$CONTAINER" 2>/dev/null || echo '<absent>')"
   echo "- engine container: $CONTAINER"
-  echo "- requests: probe 1 + C warm-up $C_ROUNDS + D T0/T1 x6 + undersized rebuilds $SP_REBUILDS + D T2 x3 + C abort streams expected $((C_ROUNDS * 4)) / launched $C_LAUNCHED / metric lines $C_LINES + C after 1"
+  echo "- requests: probe 1 + C warm-up $C_ROUNDS + D T0/T1 x6 + undersized rebuilds $SP_REBUILDS + D T2 x3 + D T3 (salted cold control) x3 + C abort streams expected $((C_ROUNDS * 4)) / launched $C_LAUNCHED / metric lines $C_LINES + C after 1 + C cold control 1"
   echo "- calibration: $PT prompt_tokens / $BYTES chars (${CPT_M} milli-chars per token); C prefix tokens:$C_PTS"
-  echo "- L2 chunks stored in the warm-up: $STORED (minimum $WARMUP_KEYS_MIN, chunk $LMC_CHUNK)"
+  echo "- L2 chunks stored in the warm-up: $STORED (minimum $WARMUP_KEYS_MIN incl. the calibration probe, chunk $LMC_CHUNK)"
   echo "- served model: $SERVED_MODEL_NAME"
+  echo "- comparison: kvp_judge.py -- P = distance between next-token distributions in nats (max of the drift over the shared top-5 tokens above -6 nats before the first fork and the size of the fork itself); noise floor N = the largest P between reference runs that did not touch the path under test; PASS if Q <= max($JUDGE_PASS_ABS, 2N), FAIL if Q > max($JUDGE_FAIL_ABS, 4N), WARN between, INCONCLUSIVE if N > $JUDGE_FAIL_ABS. 'k=N' = the output token where two answers first fork ('no fork' = the same tokens throughout); a '>=' value is a lower bound."
   echo
   echo "## Scenario C (#4136, abort during a disk-backed retrieve)"
   echo
   echo "- result: **$C_VERDICT** (exit code: $([ "$C_VERDICT" = FAIL ] && echo 1 || { [ "$C_VERDICT" = INCONCLUSIVE ] && echo 5 || echo 0; }))"
   echo "- aborts: $C_LINES lines / $C_TOTAL sent, early (before first byte, on time): $C_EARLY ($C_DIST%), late (missed deadline): $C_LATE, after/into the body: $((C_TOTAL - C_EARLY - C_LATE))"
   echo "- L2 disk-read events during C: $C_READS; aborts never sent: $C_NOTSENT"
-  [ -n "$C_CMP" ] && echo "- before/after (prefix 1): $C_CMP"
+  if [ -n "$C_CMP" ]; then
+    echo "- before/after (prefix 1): $C_JLINE (after = the plain request after the abort series; references: before = the warm-up answer before the restart, cold = salted post-restart control)"
+    echo
+    echo "| prefix | prompt tokens | noise: reference pairs | after vs each reference | Q | verdict |"
+    echo "| --- | --- | --- | --- | --- | --- |"
+    echo "$C_CMP"
+    echo
+  fi
   [ -n "$C_NOTES" ] && printf '%s\n' "$C_NOTES"
   echo
   echo "## Scenario D (#5972, incomplete-object recovery)"
@@ -849,9 +1009,11 @@ SHA_5972="$(grep -A 10 '## PR #5972' "$ROOT/vendor/patches/lmcache/SOURCES.md" 2
   echo "- token target: $D_TOKEN_TARGET ($D_TARGET_SRC); prompt tokens: $D_PTS"
   echo "- L2 disk-read events during D: $D_READS, cached_tokens (T2 #1): $D_CACHED"
   echo
-  echo "| prompt | prompt tokens | answer | first divergence | verdict |"
-  echo "| --- | --- | --- | --- | --- |"
-  printf '%s\n' "$D_LINES" | grep '^|' || echo "| (none) | | | | |"
+  echo "- judge: ${D_JLINE:-<none>} (T0 cold + T1 prefix-cache before the restart, T3 salted cold after it; T2 = disk-backed)"
+  echo
+  echo "| prompt | prompt tokens | noise: reference pairs | T2 vs each reference | Q | verdict |"
+  echo "| --- | --- | --- | --- | --- | --- |"
+  printf '%s\n' "$D_LINES" | grep '^|' || echo "| (none) | | | | | |"
   [ -n "$D_NOTES" ] && printf '%s\n' "$D_NOTES"
   echo
   echo "## Control"

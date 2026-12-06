@@ -116,7 +116,11 @@ def test_r3_changed_answer_fails(tmp_path):
     assert "the plain answer CHANGED" in out, out[-800:]
     # word-level fallback must see the changed answer as well (M3b): run with
     # --reasoning-parser mimo (text lives in `reasoning`, `content` empty) and
-    # no logprobs -> ONLY the reasoning+text fallback can catch the drift.
+    # no logprobs -> ONLY the reasoning+text fallback can see the change.
+    # r34.2: without logprobs a changed answer cannot be told from an engine
+    # fork (hardware forks at token 7-23 with no disk), so it is INCONCLUSIVE
+    # (rc 5) -- NEVER PASS, and never 'nothing to compare' (that would mean
+    # the fallback ignored `reasoning`).
     srv2, port2 = h._start_api(tmp_path)
     h._Stub.turn_changed = True
     h._Stub.llprobs = False
@@ -126,9 +130,11 @@ def test_r3_changed_answer_fails(tmp_path):
     finally:
         srv2.shutdown()
     out2 = p2.stdout + p2.stderr
-    assert p2.returncode == 1, out2[-800:]
-    assert "the plain answer CHANGED" in out2, (
-        "the word fallback must ALSO catch a changed answer:\n" + out2[-800:])
+    assert p2.returncode == 5, out2[-800:]
+    assert "C result: INCONCLUSIVE" in out2, out2[-800:]
+    assert "no logprobs and the answers differ" in out2, (
+        "the word fallback must SEE the changed answer:\n" + out2[-800:])
+    assert "nothing to compare" not in out2, out2[-800:]
 
 
 # ============================================================
@@ -154,22 +160,34 @@ def test_r4_d_reads_from_c_do_not_count(tmp_path):
 # R5: reasoning + content is the compared text; empty -> INCONCLUSIVE
 # ============================================================
 def test_r5_reasoning_word_fallback(tmp_path):
-    """> R5: reasoning_mode (content empty), logprobs False -> word-level
-    fallback MUST compare reasoning text; drift at word 3 of the 3rd sighting
-    (the D T2 answer) diverges inside the fail window -> D FAIL."""
+    """> R5: reasoning_mode (content empty), logprobs False -> the word-level
+    fallback MUST compare the reasoning text. (a) no drift -> D PASS with
+    'same words' (a fallback that ignored `reasoning` would see nothing);
+    (b) drift at word 3 of T2 -> the change is SEEN: without logprobs it
+    cannot be sized, so D is INCONCLUSIVE (rc 5), never PASS (r34.2)."""
     h = _h()
     srv, port = h._start_api(tmp_path)
     h._Stub.reasoning_mode = True
     h._Stub.llprobs = False
-    h._Stub.drift = 3
     try:
         p, _ = h._run_pr(tmp_path, port, rounds=1, abort_ms=100)
     finally:
         srv.shutdown()
     out = p.stdout + p.stderr
-    assert p.returncode == 1, out[-800:]
-    m = re.search(r"^\| prompt-1 \|[^\n]*\| FAIL \|$", out, re.M)
-    assert m, "prompt-1 must show FAIL in the verdict column:\n" + out[-1200:]
+    assert "D result: PASS" in out and "same words as a reference" in out, out[-1200:]
+    srv2, port2 = h._start_api(tmp_path)
+    h._Stub.reasoning_mode = True
+    h._Stub.llprobs = False
+    h._Stub.drift = 3
+    try:
+        p2, _ = h._run_pr(tmp_path, port2, rounds=1, abort_ms=100)
+    finally:
+        srv2.shutdown()
+    out2 = p2.stdout + p2.stderr
+    assert p2.returncode == 5, out2[-800:]
+    m = re.search(r"^\| prompt-1 \|[^\n]*\| INCONCLUSIVE \|$", out2, re.M)
+    assert m, "prompt-1 must show INCONCLUSIVE in the verdict column:\n" + out2[-1200:]
+    assert "prompt-1: no logprobs and the answers differ" in out2, out2[-1200:]
 
 def test_r5_empty_answers_inconclusive(tmp_path):
     """> R5b: empty reasoning AND content, no logprobs -> the compare says

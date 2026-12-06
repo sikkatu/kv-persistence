@@ -21,20 +21,20 @@ KVP_CACHE_ROOT=/var/lib/kv-persistence/l2
 # Эвикция начинается на 90% бюджета; возврат до ~81% за один цикл
 # (0.9 порог x 0.9 от занятого = 0.81 бюджета после одного цикла -- та же
 # формула, что в docs/storage-management.ru.md; «85%» была устаревшей оценкой).
-KVP_EVICT_TRIGGER_WATERMARK=0.9
-KVP_EVICT_RATIO=0.1
+# KVP_EVICT_TRIGGER_WATERMARK=0.9
+# KVP_EVICT_RATIO=0.1
 
 # ---- lmcache-сервер -------------------------------------------------------
 # Порт запросов, куда подключается vLLM (по умолчанию ZMQ). Оставляйте loopback.
-KVP_LMCACHE_HOST=127.0.0.1
-KVP_LMCACHE_PORT=5555
+# KVP_LMCACHE_HOST=127.0.0.1
+# KVP_LMCACHE_PORT=5555
 # HTTP-фронтенд управления/метрик. Биндить только loopback: никогда не открывать
 # неаутентифицированный управление на внешнем интерфейсе.
-KVP_LMCACHE_HTTP_PORT=8081
+# KVP_LMCACHE_HTTP_PORT=8081
 # Размер уровня L1 в ГБ (буфер в RAM хоста между vLLM и NVMe).
-KVP_L1_SIZE_GB=64
+# KVP_L1_SIZE_GB=64
 # Размер чанка в токенах; 256 — задокументированный продовый дефолт.
-KVP_CHUNK_SIZE=256
+# KVP_CHUNK_SIZE=256
 
 # ---- Расположение хранилища (проверка устройства) ------------------------
 # Закрепите физическое устройство KVP_CACHE_ROOT (например, /dev/<blockdev>  (e.g. /dev/<blockdev>, /dev/sda, /dev/vda));

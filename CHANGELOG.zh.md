@@ -12,6 +12,96 @@ kv-persistence 的所有重要变更，最新的在前。此处仅保留最近 3
 针对上游 PR #4136 与 #5972 的下游补丁，见 `docs/lmcache-build.zh.md`）；
 原先固定的 **LMCache 0.5.6** 已被此自定义构建取代。
 `requirements-lmcache.txt` 现在指向派生镜像。
+### 第 34.2 轮（D/C 答案按 logprob 距离与实测噪声底比较；带 cache_salt 的冷对照；不重复的提示词）
+**硬件运行 3（2026 年 12 月 6 日，kv ff1875f + 34.1 的临时绕过）：** C PASS
+（120/120 次提前 abort，28 次磁盘读取，系列之后的答案与预热答案一致）。D 在
+三个提示词上全部 FAIL——这是误判：T0（冷）与 T1（前缀缓存，无磁盘）彼此已在
+第 7/23/10 个 token 分叉；提示词 3 上走磁盘的 T2 与 T1 的 64 个 token 完全
+相同；所有答案都通顺。贪心答案是一串 argmax 选择；不同 prefill 路径（或专家
+路由翻转）带来的 bf16 噪声会在第一个近似平局处改变选择，之后便再无一致。分叉
+的位置说明不了什么——分叉的大小才有意义。旧窗口（「32 个 token 内第一个不同
+token」）把引擎噪声判为损坏，却把保持相同 argmax 的损坏答案判为「相同」。
+* **`scripts/kvp_judge.py`（新增）**：P(X,Y) = max(drift, flip)，单位为 nat。
+  drift = 第一个分叉之前的每个位置上，两次运行 top-5 中共有 token 的 logprob
+  的最大变化（两次运行都低于 -6 nat 的 token 被跳过：bf16 尾部噪声；只出现在
+  一个列表中的 token 以另一次运行的第 5 个 logprob 为界，因此从尾部跳到头部的
+  token 会被计入；同一列表中两个 token id 共用的文本不做匹配）；flip =
+  分叉处两个被选 token 之间 logit 差距移动了多少（若某 token 不在对方 top-5
+  中，该值为下界，打印为 `P>=`）。噪声底 N = 所有提示词的参考运行之间最大的
+  P；Q = 被测答案与参考之间最小的 P。Q <= max(1.0, 2N) 为 PASS，Q >
+  max(4.0, 4N) 为 FAIL，介于两者为 WARN（rc 0，供复查）；N > 4.0（引擎自身
+  分歧过大）、缺少 logprobs 且答案不同、所有答案为空或缺少被测答案时为
+  INCONCLUSIVE。仅在不同长度处「停止」的答案永远不是 PASS（WARN）。没有
+  logprobs 时，同一提示词的所有答案用同一种单位比较（只有全部都有 token 时用
+  token，否则用 reasoning + text 的词）。
+* **参考**：D 将 T2（磁盘）与重启前的 T0（冷）、T1（前缀缓存）以及新增的
+  **T3** 比较：T3 是重启后同一提示词、带本次运行唯一 `cache_salt` 的请求——
+  vLLM 与 LMCache 都把它混入键中，因此 T3 是重启后引擎上必然的冷计算，是最
+  干净的对照（T2 与 T3 只在前缀 KV 的来源上不同）。C 将系列之后的答案与预热
+  答案以及一个加盐的冷对照比较。加盐对照若仍报告 `cached_tokens` > 0 则被排除
+  （附说明）。T2 报告 `cached_tokens=0` 时 D 为 INCONCLUSIVE（引擎什么都没
+  恢复）。
+* **请求**：每个带 logprobs 的请求都要求 `top_logprobs=5`（原为 1）；答案文件
+  保存被选 token 的 logprob、top-5 列表和 `finish_reason`；缺少 logprob 的
+  响应按「无 logprobs」处理。
+* **提示词**：正文不再是一句话重复数百次（chunk 完全相同时，从磁盘恢复的
+  错位/过期/放错的 chunk 几乎不改变任何东西）。每行都不同，访问码位于第一个
+  chunk，问题正是问它，因此答案依赖于恢复区域深处的 KV。生成器从不超过目标
+  字符数（小于一个 chunk 的校准探针保持小于一个 chunk）。
+* **预热门**：已存 chunk 的累计从校准探针之前开始，因此探针的 chunk 现在也
+  计入期望最小值——以前它们会填充累计，使缺少同样数量 chunk 的预热仍然通过。
+* **报告**：「comparison」一行解释 P/N/Q 与阈值；C 与 D 各有一张表（参考对 =
+  噪声、被测答案对每个参考、Q、判定）以及 `JUDGE verdict=... noise=...
+  pass_limit=... fail_limit=...` 一行；`k=N` 是第一个分叉，`no fork` 表示
+  token 自始至终相同。`PR_CHECKS_JUDGE_PASS_ABS` / `PR_CHECKS_JUDGE_FAIL_ABS`
+  覆盖 1.0 / 4.0 nat 阈值，并将运行标记为 TEST MODE。
+* 测试：`tests/unit/test_r342_judge.py`（28 个测试）；桩参数 `tie_at`、
+  `fork_phases`、`flatten_phase`、`soften_phase`、`lp_jitter`、
+  `salt_hits_cache`、`t2_cached_zero`，以及 vLLM 格式的 top-5 logprobs。七个
+  断言位置窗口的旧测试按新语义改写（位置 50 的近似平局分叉为 PASS，位置 50 的
+  高置信替换为 FAIL，无 logprobs 且答案改变为 INCONCLUSIVE，绝不 PASS）。变异体
+  J1-J11、S1-S11 全部 RED。
+* **校准说明**：1.0 / 4.0 阈值与 -6 nat 截断是初始值。下一次硬件报告会打印 N
+  和每一对的数值；若引擎自身噪声接近阈值，请据此调整。
+
+### 第 34.1 轮（r34 首次硬件运行：set -u 下的重启、L2 失败证据、L1 分配失败的判定、KVP_* 别名冲突、本地化漂移）
+**硬件运行（2026 年 12 月 6 日，kv ff1875f）：** r34 顺利通过预热（模型名来自
+`/v1/models`，找到 `sliding_window 128`，每 token 2.29 个字符，存入 1512 个
+chunk），随后暴露出五个缺陷——都不在 PR 中。
+* **`set -u` 下的重启**：`restart-lib.sh` 使用
+  `${KVP_LIVE_DIR:-${KVP_ROOT}/live}`，而 `KVP_ROOT` 在项目中从未定义——
+  `test-pr-checks.sh` 在缓存重启之后、引擎启动之前以
+  `KVP_ROOT: unbound variable` 退出（引擎停在关闭状态）。现在 live 目录为
+  `${KVP_LIVE_DIR:-<scripts>/../live}`；`test-pr-checks.sh` 在重启前导出
+  `KVP_LIVE_DIR`；跳过 IPC 的提示不再展开裸 `$KVP_SKIP_IPC_TEST`。测试框架总是
+  设置 `KVP_LIVE_DIR`，因此没有任何测试走到这一行（自 r32 起潜伏）。
+* **L2 失败证据**：预热门把扫描器输出丢进 `/dev/null`，不给出原因。现在块保存在
+  `$OUTDIR/l2-failures-<mark>.txt`，另有摘要（`.summary.txt`：失败任务数、L1
+  分配失败数、最先的原因行）并在消息中引用。原因在扫描器起始行的前一行记录，
+  因此摘要单独检索它。
+* **L1 分配失败属于基础设施**：硬件上的写入失败链为
+  `Failed to batched allocate ... no enough memory` -> `Serde wrapper: temp
+  alloc failed` -> `Store task N ... failed`（zstd serde 的临时缓冲区来自占用
+  0.86、低于 0.9 淘汰水位、已碎片化的 L1）。此类失败使预热 INCONCLUSIVE 并给出
+  修复提示，使 C/D 为 INCONCLUSIVE（既非 PASS 也非 FAIL），注明
+  「not attributed to #4136/#5972」；其它写入失败仍为 FAIL。
+* **KVP_* 别名冲突可见**：第 28 轮之前复制的 `cache.env.local` 仍带有
+  `KVP_EVICT_TRIGGER_WATERMARK=0.9`，静默覆盖了 `lmcache-server.env.local` 中的
+  `LMCACHE_EVICTION_TRIGGER_WATERMARK=0.75`。`_kvp_load_env` 现在打印
+  `CONFIG WARNING: <KVP>=<v> OVERRIDES <LMCACHE>=<v> set in a .local file
+  (effective: ...)`；覆盖随附默认值仍保持静默；优先级不变。
+* **本地化漂移**：`configs/generic/cache.env.ru`/`.zh` 中有 7 个（zh：8 个）
+  `KVP_*` 别名处于启用状态，而英文基准中它们被注释（淘汰、主机、端口、L1 大小、
+  chunk 大小，zh 还有 `KVP_CACHE_BYPASS`）；把 `.ru` 复制为 `.local` 会静默覆盖
+  `LMCACHE_*` 设置。已同步；新的对等测试同时比较启用/注释状态。
+* 测试：`tests/unit/test_r341_regression.py`（12 个）；桩新增 `inject_log`
+  （按阶段写入原样的 LMCache 日志行，含 `@post_restart`）。变异体 M1-M10 全部
+  RED（M1 复现硬件上的 `KVP_ROOT: unbound variable`）。
+* **运维提示**：检查 `configs/generic/cache.env.local` 中是否有启用的
+  `KVP_EVICT_*`、`KVP_LMCACHE_*`、`KVP_L1_SIZE_GB`、`KVP_CHUNK_SIZE` 行——它们会
+  覆盖对应的 `LMCACHE_*`。L1 分配失败本身此处未修复（临时措施：降低水位；
+  淘汰后重试的 LMCache 补丁另起一轮）。
+
 ### 第 34 轮（请求错误可见、vLLM 请求契约、C 前后对等、按 T2 的磁盘证据、reasoning 比较、模型名、提示词尺寸、预热门、滑动窗口、未发送 abort、C 内部失败不中断、诚实报告）
 **评审（2026 年 12 月 2 日，kv 24ff1de / recipes 273506d）：** 检查在第一个请求即失败：
 `chat()` 总是发送 `top_logprobs:1`（即使与 `logprobs:false` 一起），固定版本 vLLM
